@@ -1,14 +1,49 @@
 #include "common.h"
+
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
-static int create_fifo_if_needed(const char *fifo_path) {
-    if (mkfifo(fifo_path, 0666) == -1 && errno != EEXIST) {
+typedef struct {
+    pid_t runner_pid;
+    int user_id;
+    long command_id;
+    struct timeval submitted_at;
+} scheduled_command_t;
+
+typedef enum {
+    SCHED_FIFO = 0,
+    SCHED_FAIR = 1
+} sched_policy_t;
+
+typedef struct {
+    int max_parallel;
+    int shutdown_requested;
+    pid_t shutdown_runner_pid;
+    sched_policy_t policy;
+    int last_dispatched_user;
+    scheduled_command_t scheduled[MAX_QUEUE_ITEMS];
+    int scheduled_count;
+    scheduled_command_t executing[MAX_QUEUE_ITEMS];
+    int executing_count;
+} controller_state_t;
+
+static int ensure_runtime_dirs(void) {
+    if (mkdir("tmp", 0777) == -1 && errno != EEXIST) {
+        perror("mkdir tmp");
+        return -1;
+    }
+    return 0;
+}
+
+static int create_fifo_if_needed(const char *path) {
+    if (mkfifo(path, 0666) == -1 && errno != EEXIST) {
         perror("mkfifo");
         return -1;
     }
@@ -23,113 +58,338 @@ static int open_fifo(const char *path, int flags) {
     return fd;
 }
 
-static void trim_newline(char *s) {
-    size_t len = strlen(s);
-    if (len > 0 && s[len - 1] == '\n') {
-        s[len - 1] = '\0';
-    }
+static void build_runner_fifo_path(pid_t pid, char *buffer, size_t buffer_len) {
+    snprintf(buffer, buffer_len, RUNNER_FIFO_TEMPLATE, (int)pid);
 }
 
-static const char *status_to_string(status_code_t code) {
-    switch (code) {
-    case STATUS_STARTED:
-        return "STATUS_STARTED";
-    case STATUS_CMD_RECEIVED:
-        return "STATUS_CMD_RECEIVED";
-    case STATUS_EXECUTING:
-        return "STATUS_EXECUTING";
-    case STATUS_COMPLETED:
-        return "STATUS_COMPLETED";
-    case STATUS_ERROR:
-        return "STATUS_ERROR";
-    case STATUS_TERMINATED:
-        return "STATUS_TERMINATED";
-    default:
-        return "STATUS_UNKNOWN";
-    }
+static double elapsed_seconds(const struct timeval *start, const struct timeval *end) {
+    double seconds = (double)(end->tv_sec - start->tv_sec);
+    double useconds = (double)(end->tv_usec - start->tv_usec) / 1000000.0;
+    return seconds + useconds;
 }
 
-int run_controller(void) {
-    int cmd_fd;
-    int status_fd;
-    char input[MAX_COMMAND_LEN];
+static int send_response(pid_t runner_pid, const response_message_t *response) {
+    char fifo_path[4096];
+    int fifo_fd;
+    ssize_t n;
 
-    if (create_fifo_if_needed(CMD_FIFO_PATH) != 0) {
-        return -1;
-    }
-    if (create_fifo_if_needed(STATUS_FIFO_PATH) != 0) {
-        return -1;
-    }
-
-    cmd_fd = open_fifo(CMD_FIFO_PATH, O_RDWR);
-    if (cmd_fd < 0) {
+    build_runner_fifo_path(runner_pid, fifo_path, sizeof(fifo_path));
+    fifo_fd = open_fifo(fifo_path, O_WRONLY);
+    if (fifo_fd < 0) {
         return -1;
     }
 
-    status_fd = open_fifo(STATUS_FIFO_PATH, O_RDWR);
-    if (status_fd < 0) {
-        close(cmd_fd);
+    n = write(fifo_fd, response, sizeof(*response));
+    close(fifo_fd);
+
+    if (n != (ssize_t)sizeof(*response)) {
+        perror("write runner fifo");
+        return -1;
+    }
+    return 0;
+}
+
+static int remove_scheduled_at(controller_state_t *state, int index, scheduled_command_t *out) {
+    int i;
+
+    if (index < 0 || index >= state->scheduled_count) {
         return -1;
     }
 
-    printf("Controller pronto. Escreve comandos (ou 'exit' para terminar).\n");
+    *out = state->scheduled[index];
+    for (i = index; i < state->scheduled_count - 1; i++) {
+        state->scheduled[i] = state->scheduled[i + 1];
+    }
+    state->scheduled_count--;
+    return 0;
+}
 
-    while (1) {
-        command_message_t cmd_msg;
-        status_message_t status_msg;
-        ssize_t n;
+static int append_executing(controller_state_t *state, const scheduled_command_t *command) {
+    if (state->executing_count >= MAX_QUEUE_ITEMS) {
+        return -1;
+    }
+    state->executing[state->executing_count++] = *command;
+    return 0;
+}
 
-        printf("controller> ");
-        fflush(stdout);
+static int next_scheduled_index(const controller_state_t *state) {
+    int i;
 
-        if (fgets(input, sizeof(input), stdin) == NULL) {
-            break;
+    if (state->scheduled_count <= 0) {
+        return -1;
+    }
+
+    if (state->policy == SCHED_FIFO) {
+        return 0;
+    }
+
+    for (i = 0; i < state->scheduled_count; i++) {
+        if (state->scheduled[i].user_id != state->last_dispatched_user) {
+            return i;
+        }
+    }
+
+    return 0;
+}
+
+static int log_finished_command(const scheduled_command_t *command, int exit_status) {
+    struct timeval finished_at;
+    int fd;
+    char buf[512];
+    int len;
+
+    if (gettimeofday(&finished_at, NULL) != 0) {
+        perror("gettimeofday");
+        return -1;
+    }
+
+    fd = open(HISTORY_LOG_PATH, O_WRONLY | O_CREAT | O_APPEND, 0666);
+    if (fd < 0) {
+        perror("open history");
+        return -1;
+    }
+
+    len = snprintf(buf, sizeof(buf),
+                   "user=%d command=%ld runner=%d duration=%.6f exit=%d\n",
+                   command->user_id,
+                   command->command_id,
+                   (int)command->runner_pid,
+                   elapsed_seconds(&command->submitted_at, &finished_at),
+                   exit_status);
+    if (len > 0) {
+        write(fd, buf, (size_t)len);
+    }
+    close(fd);
+    return 0;
+}
+
+static int find_executing_index(const controller_state_t *state, pid_t runner_pid, long command_id) {
+    int i;
+
+    for (i = 0; i < state->executing_count; i++) {
+        if (state->executing[i].runner_pid == runner_pid && state->executing[i].command_id == command_id) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void remove_executing_at(controller_state_t *state, int index) {
+    int i;
+
+    for (i = index; i < state->executing_count - 1; i++) {
+        state->executing[i] = state->executing[i + 1];
+    }
+    state->executing_count--;
+}
+
+static int send_query_result(pid_t runner_pid, const controller_state_t *state) {
+    response_message_t response;
+    int i;
+
+    memset(&response, 0, sizeof(response));
+    response.type = RESP_QUERY_RESULT;
+    response.executing_count = state->executing_count;
+    response.scheduled_count = state->scheduled_count;
+
+    for (i = 0; i < state->executing_count; i++) {
+        response.executing[i].user_id = state->executing[i].user_id;
+        response.executing[i].command_id = state->executing[i].command_id;
+    }
+
+    for (i = 0; i < state->scheduled_count; i++) {
+        response.scheduled[i].user_id = state->scheduled[i].user_id;
+        response.scheduled[i].command_id = state->scheduled[i].command_id;
+    }
+
+    return send_response(runner_pid, &response);
+}
+
+static int send_simple_response(pid_t runner_pid, response_type_t type, long command_id, const char *error_message) {
+    response_message_t response;
+
+    memset(&response, 0, sizeof(response));
+    response.type = type;
+    response.command_id = command_id;
+
+    if (error_message != NULL) {
+        strncpy(response.error_message, error_message, sizeof(response.error_message) - 1);
+    }
+
+    return send_response(runner_pid, &response);
+}
+
+static int schedule_dispatch(controller_state_t *state) {
+    while (!state->shutdown_requested &&
+           state->executing_count < state->max_parallel &&
+           state->scheduled_count > 0) {
+        scheduled_command_t command;
+        int idx;
+
+        int scheduled_idx = next_scheduled_index(state);
+
+        if (scheduled_idx < 0) {
+            return -1;
         }
 
-        trim_newline(input);
-        if (input[0] == '\0') {
+        if (remove_scheduled_at(state, scheduled_idx, &command) != 0) {
+            return -1;
+        }
+
+        if (append_executing(state, &command) != 0) {
+            send_simple_response(command.runner_pid,
+                                 RESP_ERROR,
+                                 command.command_id,
+                                 "controller queue overflow");
             continue;
         }
 
-        memset(&cmd_msg, 0, sizeof(cmd_msg));
-        cmd_msg.type = CMD_EXECUTE;
-        cmd_msg.runner_pid = 0;
-        strncpy(cmd_msg.command_string, input, MAX_COMMAND_LEN - 1);
-
-        if (strcmp(input, "exit") == 0 || strcmp(input, "quit") == 0) {
-            cmd_msg.type = CMD_TERMINATE;
-        }
-
-        n = write(cmd_fd, &cmd_msg, sizeof(cmd_msg));
-        if (n != (ssize_t)sizeof(cmd_msg)) {
-            perror("write cmd_fifo");
-            break;
-        }
-
-        if (cmd_msg.type == CMD_TERMINATE) {
-            break;
-        }
-
-        for (int i = 0; i < 16; i++) {
-            n = read(status_fd, &status_msg, sizeof(status_msg));
-            if (n == (ssize_t)sizeof(status_msg)) {
-                printf("[status] runner=%d code=%s exit=%d\n",
-                       status_msg.runner_pid,
-                       status_to_string(status_msg.code),
-                       status_msg.exit_status);
-                if (status_msg.code == STATUS_COMPLETED || status_msg.code == STATUS_ERROR) {
-                    break;
-                }
-            } else if (n < 0) {
-                perror("read status_fifo");
-                break;
+        if (send_simple_response(command.runner_pid, RESP_ALLOW_EXECUTION, command.command_id, NULL) != 0) {
+            idx = find_executing_index(state, command.runner_pid, command.command_id);
+            if (idx >= 0) {
+                remove_executing_at(state, idx);
             }
+        } else {
+            state->last_dispatched_user = command.user_id;
+        }
+    }
+    return 0;
+}
+
+static int handle_exec_request(controller_state_t *state, const request_message_t *request) {
+    scheduled_command_t command;
+
+    if (state->shutdown_requested) {
+        return send_simple_response(request->runner_pid,
+                                    RESP_ERROR,
+                                    request->command_id,
+                                    "controller is shutting down");
+    }
+
+    if (state->scheduled_count >= MAX_QUEUE_ITEMS) {
+        return send_simple_response(request->runner_pid,
+                                    RESP_ERROR,
+                                    request->command_id,
+                                    "scheduler queue is full");
+    }
+
+    command.runner_pid = request->runner_pid;
+    command.user_id = request->user_id;
+    command.command_id = request->command_id;
+    command.submitted_at = request->submitted_at;
+
+    state->scheduled[state->scheduled_count++] = command;
+
+    if (send_simple_response(request->runner_pid, RESP_ACK_SUBMITTED, request->command_id, NULL) != 0) {
+        return -1;
+    }
+
+    return schedule_dispatch(state);
+}
+
+static int handle_finished_request(controller_state_t *state, const request_message_t *request) {
+    int idx;
+
+    idx = find_executing_index(state, request->runner_pid, request->command_id);
+    if (idx < 0) {
+        return -1;
+    }
+
+    log_finished_command(&state->executing[idx], request->exit_status);
+    remove_executing_at(state, idx);
+    return schedule_dispatch(state);
+}
+
+static int controller_can_exit(const controller_state_t *state) {
+    if (!state->shutdown_requested) {
+        return 0;
+    }
+    return state->scheduled_count == 0 && state->executing_count == 0;
+}
+
+int run_controller(int max_parallel, const char *sched_policy) {
+    int request_fd;
+    controller_state_t state;
+
+    if (max_parallel <= 0) {
+        write(STDERR_FILENO, "controller: parallel-commands must be >= 1\n", 44);
+        return -1;
+    }
+
+    if (strcmp(sched_policy, "fifo") != 0 && strcmp(sched_policy, "fair") != 0) {
+        write(STDERR_FILENO, "controller: supported policies are 'fifo' and 'fair'\n", 52);
+        return -1;
+    }
+
+    memset(&state, 0, sizeof(state));
+    state.max_parallel = max_parallel;
+    state.shutdown_runner_pid = -1;
+    state.last_dispatched_user = -1;
+    state.policy = (strcmp(sched_policy, "fair") == 0) ? SCHED_FAIR : SCHED_FIFO;
+
+    if (ensure_runtime_dirs() != 0) {
+        return -1;
+    }
+
+    if (create_fifo_if_needed(REQUEST_FIFO_PATH) != 0) {
+        return -1;
+    }
+
+    request_fd = open_fifo(REQUEST_FIFO_PATH, O_RDWR);
+    if (request_fd < 0) {
+        unlink(REQUEST_FIFO_PATH);
+        return -1;
+    }
+
+    while (1) {
+        request_message_t request;
+        ssize_t n;
+
+        n = read(request_fd, &request, sizeof(request));
+
+        if (n == 0) {
+            continue;
+        }
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            perror("read request fifo");
+            break;
+        }
+        if (n != (ssize_t)sizeof(request)) {
+            continue;
+        }
+
+        switch (request.type) {
+        case REQ_EXEC:
+            handle_exec_request(&state, &request);
+            break;
+        case REQ_QUERY:
+            send_query_result(request.runner_pid, &state);
+            break;
+        case REQ_SHUTDOWN:
+            state.shutdown_requested = 1;
+            state.shutdown_runner_pid = request.runner_pid;
+            send_simple_response(request.runner_pid, RESP_SHUTDOWN_ACCEPTED, request.command_id, NULL);
+            break;
+        case REQ_FINISHED:
+            handle_finished_request(&state, &request);
+            break;
+        default:
+            send_simple_response(request.runner_pid, RESP_ERROR, request.command_id, "unknown request type");
+            break;
+        }
+
+        if (controller_can_exit(&state)) {
+            if (state.shutdown_runner_pid > 0) {
+                send_simple_response(state.shutdown_runner_pid, RESP_CONTROLLER_EXITED, 0, NULL);
+            }
+            break;
         }
     }
 
-    close(cmd_fd);
-    close(status_fd);
-    unlink(CMD_FIFO_PATH);
-    unlink(STATUS_FIFO_PATH);
+    close(request_fd);
+    unlink(REQUEST_FIFO_PATH);
     return 0;
 }
