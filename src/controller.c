@@ -10,6 +10,9 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+/* Change #3: dispatch counter per user for real round-robin */
+#define MAX_USERS 256
+
 typedef struct {
     pid_t runner_pid;
     int user_id;
@@ -22,6 +25,12 @@ typedef enum {
     SCHED_FAIR = 1
 } sched_policy_t;
 
+/* Change #3: per-user dispatch counter for fair round-robin */
+typedef struct {
+    int user_id;
+    int dispatch_count;
+} user_dispatch_t;
+
 typedef struct {
     int max_parallel;
     int shutdown_requested;
@@ -32,7 +41,17 @@ typedef struct {
     int scheduled_count;
     scheduled_command_t executing[MAX_QUEUE_ITEMS];
     int executing_count;
+    /* Change #3: dispatch history for fair scheduling */
+    user_dispatch_t user_dispatches[MAX_USERS];
+    int user_dispatch_count;
 } controller_state_t;
+
+/* Change #4: centralized command ID generator */
+static long next_id = 1;
+
+static long generate_command_id(void) {
+    return next_id++;
+}
 
 static int ensure_runtime_dirs(void) {
     if (mkdir("tmp", 0777) == -1 && errno != EEXIST) {
@@ -68,7 +87,30 @@ static double elapsed_seconds(const struct timeval *start, const struct timeval 
     return seconds + useconds;
 }
 
-static int send_response(pid_t runner_pid, const response_message_t *response) {
+/* Change #5: separate send functions for simple and query responses */
+
+static int send_simple_to_runner(pid_t runner_pid, const simple_response_t *response) {
+    char fifo_path[4096];
+    int fifo_fd;
+    ssize_t n;
+
+    build_runner_fifo_path(runner_pid, fifo_path, sizeof(fifo_path));
+    fifo_fd = open_fifo(fifo_path, O_WRONLY);
+    if (fifo_fd < 0) {
+        return -1;
+    }
+
+    n = write(fifo_fd, response, sizeof(*response));
+    close(fifo_fd);
+
+    if (n != (ssize_t)sizeof(*response)) {
+        perror("write runner fifo");
+        return -1;
+    }
+    return 0;
+}
+
+static int send_query_to_runner(pid_t runner_pid, const query_response_t *response) {
     char fifo_path[4096];
     int fifo_fd;
     ssize_t n;
@@ -112,22 +154,47 @@ static int append_executing(controller_state_t *state, const scheduled_command_t
     return 0;
 }
 
-static int count_user_executing(const controller_state_t *state, int user_id) {
+/*
+ * Change #3: find or create dispatch counter for a user.
+ * Returns the number of times this user has been dispatched.
+ */
+static int get_user_dispatch_count(const controller_state_t *state, int user_id) {
     int i;
-    int count = 0;
 
-    for (i = 0; i < state->executing_count; i++) {
-        if (state->executing[i].user_id == user_id) {
-            count++;
+    for (i = 0; i < state->user_dispatch_count; i++) {
+        if (state->user_dispatches[i].user_id == user_id) {
+            return state->user_dispatches[i].dispatch_count;
         }
     }
-    return count;
+    return 0;
 }
 
+static void increment_user_dispatch(controller_state_t *state, int user_id) {
+    int i;
+
+    for (i = 0; i < state->user_dispatch_count; i++) {
+        if (state->user_dispatches[i].user_id == user_id) {
+            state->user_dispatches[i].dispatch_count++;
+            return;
+        }
+    }
+
+    /* New user — add entry */
+    if (state->user_dispatch_count < MAX_USERS) {
+        state->user_dispatches[state->user_dispatch_count].user_id = user_id;
+        state->user_dispatches[state->user_dispatch_count].dispatch_count = 1;
+        state->user_dispatch_count++;
+    }
+}
+
+/*
+ * Change #3: real round-robin — picks the user with the fewest total
+ * dispatches that has a pending command. On tie, uses FIFO order.
+ */
 static int next_scheduled_index(const controller_state_t *state) {
     int i;
     int best;
-    int best_count;
+    int best_dispatches;
 
     if (state->scheduled_count <= 0) {
         return -1;
@@ -137,25 +204,17 @@ static int next_scheduled_index(const controller_state_t *state) {
         return 0;
     }
 
-    /* Fair: pick user with fewest executing commands.
-     * Tiebreak: prefer a different user from last dispatched,
-     * then FIFO order (earliest in queue). */
     best = 0;
-    best_count = count_user_executing(state, state->scheduled[0].user_id);
+    best_dispatches = get_user_dispatch_count(state, state->scheduled[0].user_id);
 
     for (i = 1; i < state->scheduled_count; i++) {
-        int cnt = count_user_executing(state, state->scheduled[i].user_id);
+        int d = get_user_dispatch_count(state, state->scheduled[i].user_id);
 
-        if (cnt < best_count) {
+        if (d < best_dispatches) {
             best = i;
-            best_count = cnt;
-        } else if (cnt == best_count) {
-            /* Tiebreak: prefer different user from last dispatched */
-            if (state->scheduled[best].user_id == state->last_dispatched_user &&
-                state->scheduled[i].user_id != state->last_dispatched_user) {
-                best = i;
-            }
+            best_dispatches = d;
         }
+        /* On tie, FIFO order wins (earliest index = first arrived) */
     }
 
     return best;
@@ -212,8 +271,9 @@ static void remove_executing_at(controller_state_t *state, int index) {
     state->executing_count--;
 }
 
+/* Change #5: send_query_result now uses query_response_t */
 static int send_query_result(pid_t runner_pid, const controller_state_t *state) {
-    response_message_t response;
+    query_response_t response;
     int i;
 
     memset(&response, 0, sizeof(response));
@@ -231,11 +291,12 @@ static int send_query_result(pid_t runner_pid, const controller_state_t *state) 
         response.scheduled[i].command_id = state->scheduled[i].command_id;
     }
 
-    return send_response(runner_pid, &response);
+    return send_query_to_runner(runner_pid, &response);
 }
 
+/* Change #5: send_simple_response now uses simple_response_t */
 static int send_simple_response(pid_t runner_pid, response_type_t type, long command_id, const char *error_message) {
-    response_message_t response;
+    simple_response_t response;
 
     memset(&response, 0, sizeof(response));
     response.type = type;
@@ -245,7 +306,7 @@ static int send_simple_response(pid_t runner_pid, response_type_t type, long com
         strncpy(response.error_message, error_message, sizeof(response.error_message) - 1);
     }
 
-    return send_response(runner_pid, &response);
+    return send_simple_to_runner(runner_pid, &response);
 }
 
 static int schedule_dispatch(controller_state_t *state) {
@@ -280,39 +341,46 @@ static int schedule_dispatch(controller_state_t *state) {
             }
         } else {
             state->last_dispatched_user = command.user_id;
+            /* Change #3: track dispatch count for round-robin */
+            increment_user_dispatch(state, command.user_id);
         }
     }
     return 0;
 }
 
+/*
+ * Changes #1, #2, #4:
+ *  - No RESP_ACK_SUBMITTED sent (removed from protocol)
+ *  - submitted_at timestamped here, not from request
+ *  - command_id assigned here via generate_command_id()
+ */
 static int handle_exec_request(controller_state_t *state, const request_message_t *request) {
     scheduled_command_t command;
 
     if (state->shutdown_requested) {
         return send_simple_response(request->runner_pid,
                                     RESP_ERROR,
-                                    request->command_id,
+                                    0,
                                     "controller is shutting down");
     }
 
     if (state->scheduled_count >= MAX_QUEUE_ITEMS) {
         return send_simple_response(request->runner_pid,
                                     RESP_ERROR,
-                                    request->command_id,
+                                    0,
                                     "scheduler queue is full");
     }
 
     command.runner_pid = request->runner_pid;
     command.user_id = request->user_id;
-    command.command_id = request->command_id;
+    /* Change #4: controller assigns the command ID */
+    command.command_id = generate_command_id();
+    /* Change #2: controller timestamps on receipt */
     gettimeofday(&command.submitted_at, NULL);
 
     state->scheduled[state->scheduled_count++] = command;
 
-    if (send_simple_response(request->runner_pid, RESP_ACK_SUBMITTED, request->command_id, NULL) != 0) {
-        return -1;
-    }
-
+    /* Change #1: no ACK sent — go straight to dispatch */
     return schedule_dispatch(state);
 }
 
@@ -364,6 +432,8 @@ int run_controller(int max_parallel, const char *sched_policy) {
         return -1;
     }
 
+    /* Change #6: O_RDWR keeps the FIFO open even when no writers are
+     * connected, preventing read() from returning EOF (0). */
     request_fd = open_fifo(REQUEST_FIFO_PATH, O_RDWR);
     if (request_fd < 0) {
         unlink(REQUEST_FIFO_PATH);
@@ -400,13 +470,13 @@ int run_controller(int max_parallel, const char *sched_policy) {
         case REQ_SHUTDOWN:
             state.shutdown_requested = 1;
             state.shutdown_runner_pid = request.runner_pid;
-            send_simple_response(request.runner_pid, RESP_SHUTDOWN_ACCEPTED, request.command_id, NULL);
+            send_simple_response(request.runner_pid, RESP_SHUTDOWN_ACCEPTED, 0, NULL);
             break;
         case REQ_FINISHED:
             handle_finished_request(&state, &request);
             break;
         default:
-            send_simple_response(request.runner_pid, RESP_ERROR, request.command_id, "unknown request type");
+            send_simple_response(request.runner_pid, RESP_ERROR, 0, "unknown request type");
             break;
         }
 

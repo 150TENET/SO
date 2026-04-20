@@ -35,22 +35,9 @@ static void build_runner_fifo_path(pid_t pid, char *buffer, size_t buffer_len) {
     snprintf(buffer, buffer_len, RUNNER_FIFO_TEMPLATE, (int)pid);
 }
 
-static long generate_command_id(void) {
-    struct timeval tv;
-    long value;
-    long pid_part;
-
-    if (gettimeofday(&tv, NULL) != 0) {
-        return (long)getpid();
-    }
-
-    pid_part = (long)(getpid() % 100000);
-    value = (long)((tv.tv_sec % 100000) * 1000000L + tv.tv_usec + (pid_part * 1000000L));
-    if (value < 0) {
-        value = -value;
-    }
-    return value;
-}
+/*
+ * Change #4: removed generate_command_id() — the controller assigns IDs.
+ */
 
 static int send_request(const request_message_t *request) {
     int request_fd;
@@ -93,7 +80,9 @@ static int create_runner_fifo(char *path, size_t path_len) {
     return 0;
 }
 
-static int wait_response(response_message_t *response, int fifo_fd) {
+/* Change #5: separate read functions for simple and query responses */
+
+static int wait_simple_response(simple_response_t *response, int fifo_fd) {
     ssize_t n;
 
     n = read(fifo_fd, response, sizeof(*response));
@@ -107,7 +96,22 @@ static int wait_response(response_message_t *response, int fifo_fd) {
     return 0;
 }
 
-static void print_query_result(const response_message_t *response) {
+static int wait_query_response(query_response_t *response, int fifo_fd) {
+    ssize_t n;
+
+    n = read(fifo_fd, response, sizeof(*response));
+    if (n < 0) {
+        perror("read runner fifo");
+        return -1;
+    }
+    if (n != (ssize_t)sizeof(*response)) {
+        return -1;
+    }
+    return 0;
+}
+
+/* Change #5: print_query_result now takes query_response_t */
+static void print_query_result(const query_response_t *response) {
     int i;
     char buf[256];
     int len;
@@ -418,11 +422,17 @@ static int run_command_and_notify(int user_id, long command_id, char **cmd_argv)
     return exit_status;
 }
 
+/*
+ * Changes #1, #4, #5:
+ *  - Prints "submitted" immediately after sending (no ACK to wait for)
+ *  - No command_id generated locally; receives it from controller in response
+ *  - Uses simple_response_t instead of response_message_t
+ */
 static int mode_execute(int user_id, int cmd_argc, char **cmd_argv) {
     char runner_fifo_path[PATH_MAX];
     int runner_fd;
     request_message_t request;
-    response_message_t response;
+    simple_response_t response;
     long command_id;
     int result;
 
@@ -431,12 +441,12 @@ static int mode_execute(int user_id, int cmd_argc, char **cmd_argv) {
         return -1;
     }
 
-    command_id = generate_command_id();
-
     if (create_runner_fifo(runner_fifo_path, sizeof(runner_fifo_path)) != 0) {
         return -1;
     }
 
+    /* Change #6: O_RDWR keeps the FIFO open even when no writers are
+     * connected, preventing read() from returning EOF (0). */
     runner_fd = open_fifo(runner_fifo_path, O_RDWR);
     if (runner_fd < 0) {
         unlink(runner_fifo_path);
@@ -447,7 +457,7 @@ static int mode_execute(int user_id, int cmd_argc, char **cmd_argv) {
     request.type = REQ_EXEC;
     request.runner_pid = getpid();
     request.user_id = user_id;
-    request.command_id = command_id;
+    /* Change #4: no command_id set — controller assigns it */
 
     if (send_request(&request) != 0) {
         close(runner_fd);
@@ -455,33 +465,36 @@ static int mode_execute(int user_id, int cmd_argc, char **cmd_argv) {
         return -1;
     }
 
+    /*
+     * Change #1: loop only handles RESP_ALLOW_EXECUTION and RESP_ERROR.
+     * Change #4: command_id comes from the controller response.
+     */
     while (1) {
-        if (wait_response(&response, runner_fd) != 0) {
+        if (wait_simple_response(&response, runner_fd) != 0) {
             close(runner_fd);
             unlink(runner_fifo_path);
             return -1;
         }
 
-        if (response.type == RESP_ACK_SUBMITTED && response.command_id == command_id) {
-            char msg_buf[128];
-            int msg_len = snprintf(msg_buf, sizeof(msg_buf), "[runner] command %ld submitted\n", command_id);
-            if (msg_len > 0) write(STDOUT_FILENO, msg_buf, (size_t)msg_len);
-            continue;
-        }
-
-        if (response.type == RESP_ALLOW_EXECUTION && response.command_id == command_id) {
+        if (response.type == RESP_ALLOW_EXECUTION) {
+            command_id = response.command_id;
+            {
+                char msg_buf[128];
+                int msg_len = snprintf(msg_buf, sizeof(msg_buf),
+                                       "[runner] command %ld submitted\n", command_id);
+                if (msg_len > 0) write(STDOUT_FILENO, msg_buf, (size_t)msg_len);
+            }
             result = run_command_and_notify(user_id, command_id, cmd_argv);
             close(runner_fd);
             unlink(runner_fifo_path);
             return result;
         }
 
-        if (response.type == RESP_ERROR && response.command_id == command_id) {
+        if (response.type == RESP_ERROR) {
             {
                 char err_buf[256];
                 int err_len = snprintf(err_buf, sizeof(err_buf),
-                                       "[runner] controller error for command %ld: %s\n",
-                                       command_id,
+                                       "[runner] controller error: %s\n",
                                        response.error_message);
                 if (err_len > 0) write(STDERR_FILENO, err_buf, (size_t)err_len);
             }
@@ -492,16 +505,19 @@ static int mode_execute(int user_id, int cmd_argc, char **cmd_argv) {
     }
 }
 
+/* Change #5: mode_query uses query_response_t */
 static int mode_query(void) {
     char runner_fifo_path[PATH_MAX];
     int runner_fd;
     request_message_t request;
-    response_message_t response;
+    query_response_t response;
 
     if (create_runner_fifo(runner_fifo_path, sizeof(runner_fifo_path)) != 0) {
         return -1;
     }
 
+    /* Change #6: O_RDWR keeps the FIFO open even when no writers are
+     * connected, preventing read() from returning EOF (0). */
     runner_fd = open_fifo(runner_fifo_path, O_RDWR);
     if (runner_fd < 0) {
         unlink(runner_fifo_path);
@@ -518,7 +534,7 @@ static int mode_query(void) {
         return -1;
     }
 
-    if (wait_response(&response, runner_fd) != 0) {
+    if (wait_query_response(&response, runner_fd) != 0) {
         close(runner_fd);
         unlink(runner_fifo_path);
         return -1;
@@ -533,16 +549,19 @@ static int mode_query(void) {
     return 0;
 }
 
+/* Change #5: mode_shutdown uses simple_response_t */
 static int mode_shutdown(void) {
     char runner_fifo_path[PATH_MAX];
     int runner_fd;
     request_message_t request;
-    response_message_t response;
+    simple_response_t response;
 
     if (create_runner_fifo(runner_fifo_path, sizeof(runner_fifo_path)) != 0) {
         return -1;
     }
 
+    /* Change #6: O_RDWR keeps the FIFO open even when no writers are
+     * connected, preventing read() from returning EOF (0). */
     runner_fd = open_fifo(runner_fifo_path, O_RDWR);
     if (runner_fd < 0) {
         unlink(runner_fifo_path);
@@ -563,7 +582,7 @@ static int mode_shutdown(void) {
     write(STDOUT_FILENO, "[runner] waiting for controller to shutdown...\n", 47);
 
     while (1) {
-        if (wait_response(&response, runner_fd) != 0) {
+        if (wait_simple_response(&response, runner_fd) != 0) {
             close(runner_fd);
             unlink(runner_fifo_path);
             return -1;
@@ -675,7 +694,7 @@ int run_runner(int argc, char *argv[]) {
     }
 
     write(STDERR_FILENO,
-          "Usage: ./runner -e <user-id> <command> [args...] | -c | -s\n",
-            60);
+          "Usage: ./runner -e <user-id> \"<command>\" | -c | -s\n",
+            52);
     return 1;
 }
