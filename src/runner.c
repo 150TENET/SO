@@ -13,6 +13,7 @@
 
 #define MAX_PIPE_CMDS 16
 #define MAX_CMD_ARGS 64
+#define MAX_CMD_LINE 4096
 
 typedef struct {
     char *argv[MAX_CMD_ARGS];
@@ -447,7 +448,6 @@ static int mode_execute(int user_id, int cmd_argc, char **cmd_argv) {
     request.runner_pid = getpid();
     request.user_id = user_id;
     request.command_id = command_id;
-    gettimeofday(&request.submitted_at, NULL);
 
     if (send_request(&request) != 0) {
         close(runner_fd);
@@ -455,17 +455,18 @@ static int mode_execute(int user_id, int cmd_argc, char **cmd_argv) {
         return -1;
     }
 
-    {
-        char msg_buf[128];
-        int msg_len = snprintf(msg_buf, sizeof(msg_buf), "[runner] command %ld submitted\n", command_id);
-        if (msg_len > 0) write(STDOUT_FILENO, msg_buf, (size_t)msg_len);
-    }
-
     while (1) {
         if (wait_response(&response, runner_fd) != 0) {
             close(runner_fd);
             unlink(runner_fifo_path);
             return -1;
+        }
+
+        if (response.type == RESP_ACK_SUBMITTED && response.command_id == command_id) {
+            char msg_buf[128];
+            int msg_len = snprintf(msg_buf, sizeof(msg_buf), "[runner] command %ld submitted\n", command_id);
+            if (msg_len > 0) write(STDOUT_FILENO, msg_buf, (size_t)msg_len);
+            continue;
         }
 
         if (response.type == RESP_ALLOW_EXECUTION && response.command_id == command_id) {
@@ -596,21 +597,56 @@ static int parse_user_id(const char *value, int *user_id) {
     return 0;
 }
 
+static int tokenize_command_args(int cmd_argc, char **cmd_argv,
+                                  char *cmd_buf, size_t buf_len,
+                                  char **tokens, int max_tokens) {
+    size_t pos = 0;
+    int i;
+    char *tok;
+    int count = 0;
+
+    /* Join all command arguments into a single string */
+    for (i = 0; i < cmd_argc; i++) {
+        size_t len = strlen(cmd_argv[i]);
+        if (pos + len + (i > 0 ? 1 : 0) >= buf_len - 1) {
+            write(STDERR_FILENO, "runner: command too long\n", 25);
+            return -1;
+        }
+        if (i > 0) cmd_buf[pos++] = ' ';
+        memcpy(cmd_buf + pos, cmd_argv[i], len);
+        pos += len;
+    }
+    cmd_buf[pos] = '\0';
+
+    /* Tokenize by whitespace */
+    tok = strtok(cmd_buf, " \t");
+    while (tok != NULL && count < max_tokens - 1) {
+        tokens[count++] = tok;
+        tok = strtok(NULL, " \t");
+    }
+    tokens[count] = NULL;
+    return count;
+}
+
 int run_runner(int argc, char *argv[]) {
     int user_id;
 
     if (argc < 2) {
         write(STDERR_FILENO,
-              "Usage: ./runner -e <user-id> <command> [args...] | -c | -s\n",
-              60);
+              "Usage: ./runner -e <user-id> \"<command>\" | -c | -s\n",
+              52);
         return 1;
     }
 
     if (strcmp(argv[1], "-e") == 0) {
+        char cmd_buf[MAX_CMD_LINE];
+        char *tokens[MAX_CMD_ARGS];
+        int token_count;
+
         if (argc < 4) {
             write(STDERR_FILENO,
-                  "Usage: ./runner -e <user-id> <command> [args...]\n",
-                50);
+                  "Usage: ./runner -e <user-id> \"<command>\" [args...]\n",
+                52);
             return 1;
         }
 
@@ -619,7 +655,15 @@ int run_runner(int argc, char *argv[]) {
             return 1;
         }
 
-        return mode_execute(user_id, argc - 3, &argv[3]);
+        token_count = tokenize_command_args(argc - 3, &argv[3],
+                                            cmd_buf, sizeof(cmd_buf),
+                                            tokens, MAX_CMD_ARGS);
+        if (token_count <= 0) {
+            write(STDERR_FILENO, "runner: empty command\n", 22);
+            return 1;
+        }
+
+        return mode_execute(user_id, token_count, tokens);
     }
 
     if (strcmp(argv[1], "-c") == 0) {

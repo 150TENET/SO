@@ -59,6 +59,14 @@ Fonte: `tests/results.csv` (gerado por `tests/benchmark.sh`).
 | fifo_mixed_p2  | fifo   | 2        | 6        | 5.024        | 3.172        | 5.005        |
 | fair_mixed_p2  | fair   | 2        | 6        | 5.021        | 3.172        | 5.007        |
 
+## Limitacoes e Trabalho Futuro
+
+1. **Colisoes de `command_id`**: O identificador e gerado com base no timestamp e PID. Em cenarios de submissao muito rapida (microsegundos) pelo mesmo processo, poderiam ocorrer colisoes. Uma solucao seria um contador atomico no controller.
+2. **Tamanho de `response_message_t`**: A struct inclui arrays `executing[128]` e `scheduled[128]` (~3 KB), mesmo em respostas simples como `RESP_ACK_SUBMITTED`. Poderia ser optimizado com um union ou structs separadas por tipo de resposta.
+3. **Ausencia de timeout no runner FIFO**: Se o controller morrer apos o runner enviar o pedido, o runner fica bloqueado em `read()` indefinidamente. Poderia ser resolvido com `poll()` ou `select()` com timeout.
+4. **Tokenizacao simples de comandos**: O split por espacos nao suporta quoting (e.g., argumentos com espacos protegidos por aspas). Para o ambito do projeto e suficiente, mas seria uma extensao natural.
+5. **Persistencia do historico**: O ficheiro `history.log` cresce sem limite. Em producao, deveria haver rotacao ou truncatura periodica.
+
 ## Conclusao Objetiva (5-8 linhas)
 
 1. O paralelismo do controller (de 1 para 2 comandos) reduz significativamente o tempo total de resposta nos cenarios testados.

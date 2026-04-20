@@ -112,8 +112,22 @@ static int append_executing(controller_state_t *state, const scheduled_command_t
     return 0;
 }
 
+static int count_user_executing(const controller_state_t *state, int user_id) {
+    int i;
+    int count = 0;
+
+    for (i = 0; i < state->executing_count; i++) {
+        if (state->executing[i].user_id == user_id) {
+            count++;
+        }
+    }
+    return count;
+}
+
 static int next_scheduled_index(const controller_state_t *state) {
     int i;
+    int best;
+    int best_count;
 
     if (state->scheduled_count <= 0) {
         return -1;
@@ -123,13 +137,28 @@ static int next_scheduled_index(const controller_state_t *state) {
         return 0;
     }
 
-    for (i = 0; i < state->scheduled_count; i++) {
-        if (state->scheduled[i].user_id != state->last_dispatched_user) {
-            return i;
+    /* Fair: pick user with fewest executing commands.
+     * Tiebreak: prefer a different user from last dispatched,
+     * then FIFO order (earliest in queue). */
+    best = 0;
+    best_count = count_user_executing(state, state->scheduled[0].user_id);
+
+    for (i = 1; i < state->scheduled_count; i++) {
+        int cnt = count_user_executing(state, state->scheduled[i].user_id);
+
+        if (cnt < best_count) {
+            best = i;
+            best_count = cnt;
+        } else if (cnt == best_count) {
+            /* Tiebreak: prefer different user from last dispatched */
+            if (state->scheduled[best].user_id == state->last_dispatched_user &&
+                state->scheduled[i].user_id != state->last_dispatched_user) {
+                best = i;
+            }
         }
     }
 
-    return 0;
+    return best;
 }
 
 static int log_finished_command(const scheduled_command_t *command, int exit_status) {
@@ -276,7 +305,7 @@ static int handle_exec_request(controller_state_t *state, const request_message_
     command.runner_pid = request->runner_pid;
     command.user_id = request->user_id;
     command.command_id = request->command_id;
-    command.submitted_at = request->submitted_at;
+    gettimeofday(&command.submitted_at, NULL);
 
     state->scheduled[state->scheduled_count++] = command;
 
