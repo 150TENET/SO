@@ -4,6 +4,16 @@
 #include <string.h>
 #include <unistd.h>
 
+
+/*
+main:
+
+- valida argc == 3
+- converte argv[1] para long (max_parallel)
+- valida numero positivo
+- chama run_controller((int)max_parallel, argv[2])
+*/
+
 int main(int argc, char *argv[]) {
     char *endptr;
     long max_parallel;

@@ -9,52 +9,75 @@
 #define PATH_MAX 4096
 #endif
 
+// nome do FIFO global de pedidos do runner para o controller
 #define REQUEST_FIFO_PATH "/tmp/so_g92_requests"
+// template do FIFO privado por PID
 #define RUNNER_FIFO_TEMPLATE "/tmp/so_g92_runner_%d"
+// ficheiro de historico das execucoes finalizadas.
 #define HISTORY_LOG_PATH "tmp/history.log"
 
+// limite maximo da fila scheduled e da lista executing.
 #define MAX_QUEUE_ITEMS 128
 
 /* ---------- Request types (runner -> controller) ---------- */
 
 typedef enum {
+    // pedido de submissao de comando para execucao.
     REQ_EXEC = 1,
+    // pedido de consulta do estado atual.
     REQ_QUERY,
+    // pedido de encerramento do controller.
     REQ_SHUTDOWN,
+    // notificacao de comando concluido.
     REQ_FINISHED
 } request_type_t;
 
-/*
- * Change #2: removed submitted_at — the controller timestamps on receipt.
- * Change #4: removed command_id — the controller assigns it centrally.
- */
+
 typedef struct {
+    // tipo de pedido (REQ_EXEC, REQ_QUERY, etc.)
     request_type_t type;
+    // PID do runner emissor 
     pid_t runner_pid;
+    // ID do utilizador que fez o pedido (obtido via getuid() no runner).
     int user_id;
-    long command_id;    /* only used in REQ_FINISHED (controller-assigned) */
-    int exit_status;    /* only used in REQ_FINISHED */
+    // usado em REQ_FINISHED para identificar comando concluído
+    long command_id;    
+    // codigo final de saida do comando (em REQ_FINISHED), ou 0 noutros casos.
+    int exit_status;    
 } request_message_t;
 
 /* ---------- Response types (controller -> runner) ---------- */
 
-/*
- * Change #1: removed RESP_ACK_SUBMITTED — the runner prints "submitted"
- *            immediately after sending the request, no ACK needed.
- */
+
 typedef enum {
+    // runner autorizado a executar.
     RESP_ALLOW_EXECUTION = 1,
+    // resposta para pedido de consulta.
     RESP_QUERY_RESULT,
+    // controller aceitou pedido de shutdown.
     RESP_SHUTDOWN_ACCEPTED,
+    // controller terminou definitivamente.
     RESP_CONTROLLER_EXITED,
+    // erro funcional/protocolar.
     RESP_ERROR
 } response_type_t;
 
 /*
- * Change #5: split into two structs.
- * simple_response_t (~140 bytes) for all types except RESP_QUERY_RESULT.
- * query_response_t  (~3 KB) only for RESP_QUERY_RESULT.
- */
+1. simple_response_t
+
+- type
+- command_id
+- error_message[128]
+
+2. query_response_t
+
+- type
+- executing_count
+- scheduled_count
+- executing[MAX_QUEUE_ITEMS] de command_info_t (user_id, command_id)
+- scheduled[MAX_QUEUE_ITEMS] de command_info_t
+*/
+
 typedef struct {
     response_type_t type;
     long command_id;

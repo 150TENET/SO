@@ -1,3 +1,21 @@
+/*
+ * controller.c - Orquestrador central de execucoes concorrentes
+ *
+ * O controller eh o servidor que:
+ *   1. Recebe pedidos de multiplos runners via FIFO global
+ *   2. Classifica comandos em fila de espera (scheduled)
+ *   3. Aplica politica de escalonamento (FIFO ou FAIR)
+ *   4. Autoriza execucao quando recursos ficam livres
+ *   5. Recebe notificacao de conclusao e liberta recursos
+ *   6. Implementa logging e shutdown gracioso
+ *
+ * Arquitetura:
+ *   - Single-threaded: processa pedidos sequencialmente
+ *   - Asincronismo via FIFO: controller autoriza, runner executa em paralelo
+ *   - Estado central: garante consistencia
+ *   - Sem mutexes: apenas um processo escreve state
+ */
+
 #include "common.h"
 
 #include <errno.h>
@@ -10,49 +28,83 @@
 #include <sys/time.h>
 #include <unistd.h>
 
-/* Change #3: dispatch counter per user for real round-robin */
 #define MAX_USERS 256
 
+/*
+ * Representa um comando enfileirado ou em execucao.
+ * Contem metadados necessarios para rastreamento e logging.
+ */
 typedef struct {
-    pid_t runner_pid;
-    int user_id;
-    long command_id;
-    struct timeval submitted_at;
+    pid_t runner_pid;         /* PID do runner que submete */
+    int user_id;              /* ID do utilizador (para fairness) */
+    long command_id;          /* ID central, unico e monotonico */
+    struct timeval submitted_at; /* Timestamp: quando controller recebeu REQ_EXEC */
 } scheduled_command_t;
 
+/*
+ * Politica de escalonamento aplicada.
+ * SCHED_FIFO: puro FIFO - sempre escolhe scheduled[0]
+ * SCHED_FAIR: escolhe job de user com menor dispatch_count (round-robin por carga)
+ */
 typedef enum {
     SCHED_FIFO = 0,
     SCHED_FAIR = 1
 } sched_policy_t;
 
-/* Change #3: per-user dispatch counter for fair round-robin */
+/*
+ * Entrada de rastreamento de despachos por utilizador.
+ * Armazenada em user_dispatches[] para suportar FAIR scheduling.
+ */
 typedef struct {
     int user_id;
-    int dispatch_count;
+    int dispatch_count;  /* Quantas vezes este user foi autorizado */
 } user_dispatch_t;
 
+/*
+ * Estado central mutavel do controller.
+ * Single-threaded: sem necessidade de mutexes.
+ * Contem todo o estado necessary para tomar decisions de escalonamento,
+ * logging, e shutdown.
+ */
 typedef struct {
-    int max_parallel;
-    int shutdown_requested;
-    pid_t shutdown_runner_pid;
-    sched_policy_t policy;
-    int last_dispatched_user;
+    int max_parallel;           /* Capacidade simultanea (jobs em executing <= isto) */
+    int shutdown_requested;     /* Flag: shutdown ativado? (1=sim, 0=nao) */
+    pid_t shutdown_runner_pid;  /* PID do runner que pediu shutdown (para resposta final) */
+    sched_policy_t policy;      /* SCHED_FIFO ou SCHED_FAIR */
+    int last_dispatched_user;   /* Historico (aux): ultimo user autorizado */
+    
+    /* Fila de espera */
     scheduled_command_t scheduled[MAX_QUEUE_ITEMS];
-    int scheduled_count;
+    int scheduled_count;        /* Quantos jobs em scheduled[] */
+    
+    /* Jobs em execucao */
     scheduled_command_t executing[MAX_QUEUE_ITEMS];
-    int executing_count;
-    /* Change #3: dispatch history for fair scheduling */
+    int executing_count;        /* Quantos jobs em executing[] (<=max_parallel sempre) */
+    
+    /* Historico de fairness por user */
     user_dispatch_t user_dispatches[MAX_USERS];
-    int user_dispatch_count;
+    int user_dispatch_count;    /* Quantas entries preenchidas */
 } controller_state_t;
 
-/* Change #4: centralized command ID generator */
+
+/* Contador global de command_id para este processo controller.
+ * Garante unicidade e ordem observavel. */
 static long next_id = 1;
 
+/*
+ * generate_command_id: devolve proximo ID unico e incrementa.
+ * Implementacao: return next_id++
+ * Garantias: monotonicamente crescente, nunca 0, unico neste processo
+ */
 static long generate_command_id(void) {
     return next_id++;
 }
 
+/*
+ * ensure_runtime_dirs: cria diretorio tmp para logs se nao existe.
+ * Ignora EEXIST (ja existe eh sucesso).
+ * Retorna: 0=sucesso, -1=erro
+ */
 static int ensure_runtime_dirs(void) {
     if (mkdir("tmp", 0777) == -1 && errno != EEXIST) {
         perror("mkdir tmp");
@@ -61,6 +113,11 @@ static int ensure_runtime_dirs(void) {
     return 0;
 }
 
+/*
+ * create_fifo_if_needed: cria FIFO em path se nao existe.
+ * Ignora EEXIST (ja existe eh sucesso).
+ * Retorna: 0=sucesso, -1=erro
+ */
 static int create_fifo_if_needed(const char *path) {
     if (mkfifo(path, 0666) == -1 && errno != EEXIST) {
         perror("mkfifo");
@@ -69,6 +126,10 @@ static int create_fifo_if_needed(const char *path) {
     return 0;
 }
 
+/*
+ * open_fifo: wrapper de open com perror automatico.
+ * Retorna: fd>0=sucesso, -1=erro (com errno setado)
+ */
 static int open_fifo(const char *path, int flags) {
     int fd = open(path, flags);
     if (fd < 0) {
@@ -77,18 +138,29 @@ static int open_fifo(const char *path, int flags) {
     return fd;
 }
 
+/*
+ * build_runner_fifo_path: constroi caminho /tmp/so_g92_runner_<pid>.
+ * Usa snprintf com RUNNER_FIFO_TEMPLATE (macro definida em common.h).
+ */
 static void build_runner_fifo_path(pid_t pid, char *buffer, size_t buffer_len) {
     snprintf(buffer, buffer_len, RUNNER_FIFO_TEMPLATE, (int)pid);
 }
 
+/*
+ * elapsed_seconds: calcula duracao em segundos entre dois timeval.
+ * Utilizado em log_finished_command para registar tempo de execucao.
+ * Retorna: double com ate 6 casas decimais (microsegundo)
+ */
 static double elapsed_seconds(const struct timeval *start, const struct timeval *end) {
     double seconds = (double)(end->tv_sec - start->tv_sec);
     double useconds = (double)(end->tv_usec - start->tv_usec) / 1000000.0;
     return seconds + useconds;
 }
 
-/* Change #5: separate send functions for simple and query responses */
-
+/* send_simple_to_runner: envia resposta simples (~140B) a runner especifico.
+ * Abre FIFO privado, escreve simple_response_t, fecha.
+ * Retorna: 0=sucesso, -1=erro
+ */
 static int send_simple_to_runner(pid_t runner_pid, const simple_response_t *response) {
     char fifo_path[4096];
     int fifo_fd;
@@ -110,6 +182,10 @@ static int send_simple_to_runner(pid_t runner_pid, const simple_response_t *resp
     return 0;
 }
 
+/* send_query_to_runner: envia resposta de consulta (ate ~3KB) a runner especifico.
+ * Identico a send_simple_to_runner mas para query_response_t (maior).
+ * Retorna: 0=sucesso, -1=erro
+ */
 static int send_query_to_runner(pid_t runner_pid, const query_response_t *response) {
     char fifo_path[4096];
     int fifo_fd;
@@ -131,6 +207,10 @@ static int send_query_to_runner(pid_t runner_pid, const query_response_t *respon
     return 0;
 }
 
+/* remove_scheduled_at: remove e devolve comando de scheduled[] por indice.
+ * Faz shift dos elementos a direita. Complexidade: O(n).
+ * Retorna: 0=sucesso, -1=erro (indice invalido)
+ */
 static int remove_scheduled_at(controller_state_t *state, int index, scheduled_command_t *out) {
     int i;
 
@@ -146,6 +226,9 @@ static int remove_scheduled_at(controller_state_t *state, int index, scheduled_c
     return 0;
 }
 
+/* append_executing: adiciona comando ao final de executing[] se houver espaco.
+ * Operacao O(1). Retorna: 0=sucesso, -1=erro (executing[] cheio)
+ */
 static int append_executing(controller_state_t *state, const scheduled_command_t *command) {
     if (state->executing_count >= MAX_QUEUE_ITEMS) {
         return -1;
@@ -154,9 +237,9 @@ static int append_executing(controller_state_t *state, const scheduled_command_t
     return 0;
 }
 
-/*
- * Change #3: find or create dispatch counter for a user.
- * Returns the number of times this user has been dispatched.
+/* get_user_dispatch_count: retorna quantas vezes um user foi despachado.
+ * Se user novo, retorna 0. Complexidade: O(user_dispatch_count).
+ * Retorna: >= 0 (dispatch_count do user, 0 se user novo/inexistente)
  */
 static int get_user_dispatch_count(const controller_state_t *state, int user_id) {
     int i;
@@ -169,6 +252,10 @@ static int get_user_dispatch_count(const controller_state_t *state, int user_id)
     return 0;
 }
 
+/* increment_user_dispatch: incrementa dispatch_count de um user.
+ * Se user novo e ha espaco, cria entry. Completa O(user_dispatch_count).
+ * Sem return: void
+ */
 static void increment_user_dispatch(controller_state_t *state, int user_id) {
     int i;
 
@@ -186,10 +273,9 @@ static void increment_user_dispatch(controller_state_t *state, int user_id) {
         state->user_dispatch_count++;
     }
 }
-
-/*
- * Change #3: real round-robin — picks the user with the fewest total
- * dispatches that has a pending command. On tie, uses FIFO order.
+/* next_scheduled_index: escolhe quale job de scheduled[] passa para executing.
+ * FIFO: retorna sempre 0. FAIR: retorna index de job com user menos servido.
+ * Retorna: >=0 (indice) ou -1 (erro/fila vazia)
  */
 static int next_scheduled_index(const controller_state_t *state) {
     int i;
@@ -220,6 +306,10 @@ static int next_scheduled_index(const controller_state_t *state) {
     return best;
 }
 
+/* log_finished_command: registra conclusao em tmp/history.log.
+ * Formato: user=<id> command=<id> runner=<pid> duration=<segundos> exit=<status>
+ * Retorna: 0=sucesso, -1=erro
+ */
 static int log_finished_command(const scheduled_command_t *command, int exit_status) {
     struct timeval finished_at;
     int fd;
@@ -251,6 +341,10 @@ static int log_finished_command(const scheduled_command_t *command, int exit_sta
     return 0;
 }
 
+/* find_executing_index: localiza job em executing[] por par (runner_pid, command_id).
+ * Pesquisa linear. Complexidade: O(executing_count).
+ * Retorna: >=0 (indice) ou -1 (nao encontrado)
+ */
 static int find_executing_index(const controller_state_t *state, pid_t runner_pid, long command_id) {
     int i;
 
@@ -262,6 +356,9 @@ static int find_executing_index(const controller_state_t *state, pid_t runner_pi
     return -1;
 }
 
+/* remove_executing_at: remove e compacta job de executing[] por indice.
+ * Complexidade: O(executing_count). Sem return: void
+ */
 static void remove_executing_at(controller_state_t *state, int index) {
     int i;
 
@@ -271,7 +368,9 @@ static void remove_executing_at(controller_state_t *state, int index) {
     state->executing_count--;
 }
 
-/* Change #5: send_query_result now uses query_response_t */
+/* send_query_result: constroi e envia snapshot de executing/scheduled como query_response_t.
+ * Retorna: 0=sucesso, -1=erro
+ */
 static int send_query_result(pid_t runner_pid, const controller_state_t *state) {
     query_response_t response;
     int i;
@@ -294,7 +393,9 @@ static int send_query_result(pid_t runner_pid, const controller_state_t *state) 
     return send_query_to_runner(runner_pid, &response);
 }
 
-/* Change #5: send_simple_response now uses simple_response_t */
+/* send_simple_response: constroi simple_response_t com seguranca e envia.
+ * Usa strncpy seguro para error_message. Retorna: 0=sucesso, -1=erro
+ */
 static int send_simple_response(pid_t runner_pid, response_type_t type, long command_id, const char *error_message) {
     simple_response_t response;
 
@@ -309,6 +410,11 @@ static int send_simple_response(pid_t runner_pid, response_type_t type, long com
     return send_simple_to_runner(runner_pid, &response);
 }
 
+/* schedule_dispatch: nucleo do algoritmo de escalonamento.
+ * Loop: autoriza jobs de scheduled[] para executing[] enquanto houver espaco.
+ * Se envio de RESP_ALLOW_EXECUTION falha, remove job de executing (evita ghost).
+ * Retorna: 0=sucesso, -1=erro
+ */
 static int schedule_dispatch(controller_state_t *state) {
     while (!state->shutdown_requested &&
            state->executing_count < state->max_parallel &&
@@ -348,11 +454,10 @@ static int schedule_dispatch(controller_state_t *state) {
     return 0;
 }
 
-/*
- * Changes #1, #2, #4:
- *  - No RESP_ACK_SUBMITTED sent (removed from protocol)
- *  - submitted_at timestamped here, not from request
- *  - command_id assigned here via generate_command_id()
+/* handle_exec_request: processa REQ_EXEC (pedido de submissao).
+ * Valida shutdown/fila cheia, gera command_id, faz timestamp, enfileira.
+ * Chama schedule_dispatch para tentar autorizar imediatamente.
+ * Retorna: 0=sucesso, -1=erro
  */
 static int handle_exec_request(controller_state_t *state, const request_message_t *request) {
     scheduled_command_t command;
@@ -384,6 +489,11 @@ static int handle_exec_request(controller_state_t *state, const request_message_
     return schedule_dispatch(state);
 }
 
+
+/* handle_finished_request: processa REQ_FINISHED (notificacao de conclusao).
+ * Localiza job, registra em log, remove de executing, tenta despachar proximos.
+ * Retorna: 0=sucesso, -1=erro (job nao encontrado)
+ */
 static int handle_finished_request(controller_state_t *state, const request_message_t *request) {
     int idx;
 
@@ -397,6 +507,10 @@ static int handle_finished_request(controller_state_t *state, const request_mess
     return schedule_dispatch(state);
 }
 
+/* controller_can_exit: verifica se pode terminar graciosamente.
+ * Condicoes: shutdown_requested=1 E scheduled_count=0 E executing_count=0
+ * Retorna: 1=sim (pode sair), 0=nao (ha trabalho pendente)
+ */
 static int controller_can_exit(const controller_state_t *state) {
     if (!state->shutdown_requested) {
         return 0;
@@ -404,6 +518,41 @@ static int controller_can_exit(const controller_state_t *state) {
     return state->scheduled_count == 0 && state->executing_count == 0;
 }
 
+/**
+ * run_controller:
+
+1. valida max_parallel > 0.
+2. valida policy em {fifo,fair}.
+3. inicializa state.
+4. garante pasta tmp.
+5. cria FIFO global REQUEST_FIFO_PATH.
+6. abre FIFO global com O_RDWR.
+
+Racional de O_RDWR no FIFO global:
+
+- evita que read retorne EOF (0) quando nao ha writers conectados
+- mantem endpoint de escrita aberto pelo proprio processo
+
+Loop infinito de processamento:
+
+- read(request_fd, &request, sizeof(request))
+- trata EINTR
+- ignora mensagens truncadas
+- dispatch por switch(request.type):
+	- REQ_EXEC -> handle_exec_request
+	- REQ_QUERY -> send_query_result
+	- REQ_SHUTDOWN -> ativa shutdown, guarda pid emissor, responde accepted
+	- REQ_FINISHED -> handle_finished_request
+	- default -> RESP_ERROR
+- apos cada pedido: verifica controller_can_exit
+	- se pode sair, envia RESP_CONTROLLER_EXITED ao runner que pediu shutdown
+	- quebra loop
+
+Fecho:
+
+- close(request_fd)
+- unlink(REQUEST_FIFO_PATH)
+ */
 int run_controller(int max_parallel, const char *sched_policy) {
     int request_fd;
     controller_state_t state;

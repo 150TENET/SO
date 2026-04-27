@@ -1,3 +1,22 @@
+/*
+ * runner.c - Cliente de execução de comandos
+ *
+ * O runner é o cliente que:
+ * 1. Submete pedidos de execução ao controller
+ * 2. Aguarda autorização para executar (para respeitar limite de paralelismo)
+ * 3. Executa comandos (com suporte a pipes | e redireções <, >, 2>)
+ * 4. Notifica o controller quando a execução termina
+ *
+ * Comunicação IPC:
+ * - FIFO Global: /tmp/so_g92_requests (runner -> controller para enviar pedidos)
+ * - FIFO Privado: /tmp/so_g92_runner_<pid> (controller -> runner para enviar respostas)
+ *
+ * Modos de funcionamento:
+ * -e <user-id> <command> [args...]  : submete e executa comando
+ * -c                                  : consulta estado de executing/scheduled
+ * -s                                  : pede shutdown do controller
+ */
+
 #include "common.h"
 
 #include <errno.h>
@@ -15,6 +34,13 @@
 #define MAX_CMD_ARGS 64
 #define MAX_CMD_LINE 4096
 
+/*
+ * Representa um comando individual numa pipeline (potencialmente separado por |).
+ * Armazena:
+ * - argv: array de argumentos (programa + argumentos)
+ * - argc: número de argumentos
+ * - input_file/output_file/error_file: ficheiros de redireção (se houver)
+ */
 typedef struct {
     char *argv[MAX_CMD_ARGS];
     int argc;
@@ -23,6 +49,20 @@ typedef struct {
     char *error_file;
 } parsed_command_t;
 
+/*
+ * open_fifo: wrapper de open com perror
+ *
+ * Abre um FIFO (ou qualquer ficheiro) com flags especificadas.
+ * Se falhar, imprime mensagem de erro com perror() e devolve -1.
+ *
+ * Argumentos:
+ *   path: caminho do FIFO
+ *   flags: flags de abertura (O_RDONLY, O_WRONLY, O_RDWR, etc.)
+ *
+ * Retorna:
+ *   > 0: file descriptor aberto com sucesso
+ *   -1: erro (errno definido)
+ */
 static int open_fifo(const char *path, int flags) {
     int fd = open(path, flags);
     if (fd < 0) {
@@ -31,14 +71,42 @@ static int open_fifo(const char *path, int flags) {
     return fd;
 }
 
+/*
+ * build_runner_fifo_path: gera caminho privado do FIFO para este runner
+ *
+ * Cada runner tem um FIFO privado único identificado pelo seu PID.
+ * O controller usa este caminho para enviar respostas individuais.
+ *
+ * Argumentos:
+ *   pid: PID do runner
+ *   buffer: where to write path
+ *   buffer_len: size of buffer
+ *
+ * Exemplo: /tmp/so_g92_runner_12345 para PID=12345
+ */
 static void build_runner_fifo_path(pid_t pid, char *buffer, size_t buffer_len) {
     snprintf(buffer, buffer_len, RUNNER_FIFO_TEMPLATE, (int)pid);
 }
 
 /*
- * Change #4: removed generate_command_id() — the controller assigns IDs.
+ * send_request: envia pedido ao controller via FIFO global
+ *
+ * Abre FIFO global do controller com O_WRONLY | O_NONBLOCK.
+ * A flag O_NONBLOCK evita bloqueio indefinido se controller não estiver a ouvir.
+ * Comportamento:
+ *   - ENXIO/ENOENT: controller não está ativo (erro específico do utilizador)
+ *   - Outros: erro genérico (reportado com perror)
+ *
+ * Escreve a estrutura request_message_t completa atomicamente (espera-se que caiba em PIPE_BUF).
+ * Valida tamanho escrito para detetar truncamentos.
+ *
+ * Argumentos:
+ *   request: apointer para request_message_t preenchido
+ *
+ * Retorna:
+ *   0: sucesso
+ *   -1: erro (controller não ativo ou falha de escrita)
  */
-
 static int send_request(const request_message_t *request) {
     int request_fd;
     ssize_t n;
@@ -63,6 +131,22 @@ static int send_request(const request_message_t *request) {
     return 0;
 }
 
+/*
+ * create_runner_fifo: cria ou recria FIFO privado para respostas do controller
+ *
+ * Se FIFO já existir (EEXIST), remove-a e recria.
+ * Isto evita lixo residual de execuções anteriores com o mesmo PID reutilizado tardiamente.
+ *
+ * O FIFO é criado com permissões 0666 para permitir acesso do controller/runner.
+ *
+ * Argumentos:
+ *   path: buffer onde escrever caminho (preenchido por build_runner_fifo_path)
+ *   path_len: tamanho do buffer
+ *
+ * Retorna:
+ *   0: sucesso
+ *   -1: erro na criação/recriação
+ */
 static int create_runner_fifo(char *path, size_t path_len) {
     build_runner_fifo_path(getpid(), path, path_len);
 
@@ -80,8 +164,25 @@ static int create_runner_fifo(char *path, size_t path_len) {
     return 0;
 }
 
-/* Change #5: separate read functions for simple and query responses */
-
+/*
+ * wait_simple_response: lê resposta simples do controller
+ *
+ * Lê exatamente sizeof(simple_response_t) do FIF privado.
+ * Qualquer leitura parcial é tratada como erro (-1), assumindo contrato de escrita atómica.
+ *
+ * A estrutura simple_response_t contém:
+ *   - type: tipo de resposta (RESP_ALLOW_EXECUTION, RESP_ERROR, etc.)
+ *   - command_id: identificador do comando (para correlação)
+ *   - error_message: mensagem de erro se houver
+ *
+ * Argumentos:
+ *   response: pointer adonde escrever response_t lida
+ *   fifo_fd: file descriptor do FIFO privado já aberto
+ *
+ * Retorna:
+ *   0: sucesso, response preenchida
+ *   -1: erro (leitura falhou ou truncada)
+ */
 static int wait_simple_response(simple_response_t *response, int fifo_fd) {
     ssize_t n;
 
@@ -96,6 +197,27 @@ static int wait_simple_response(simple_response_t *response, int fifo_fd) {
     return 0;
 }
 
+/*
+ * wait_query_response: lê resposta de consulta (maior, com listas) do controller
+ *
+ * Lê exatamente sizeof(query_response_t) do FIFO privado.
+ * Qualquer leitura parcial é tratada como erro.
+ *
+ * A estrutura query_response_t contém:
+ *   - type: sempre RESP_QUERY_RESULT
+ *   - executing_count: quantos comandos estão em execução
+ *   - scheduled_count: quantos comandos estão em espera
+ *   - executing[]: array de command_info_t (user_id, command_id)
+ *   - scheduled[]: array de command_info_t
+ *
+ * Argumentos:
+ *   response: pointer adonde escrever query_response_t lida
+ *   fifo_fd: file descriptor do FIFO privado já aberto
+ *
+ * Retorna:
+ *   0: sucesso, response preenchida
+ *   -1: erro
+ */
 static int wait_query_response(query_response_t *response, int fifo_fd) {
     ssize_t n;
 
@@ -110,7 +232,25 @@ static int wait_query_response(query_response_t *response, int fifo_fd) {
     return 0;
 }
 
-/* Change #5: print_query_result now takes query_response_t */
+/*
+ * print_query_result: imprime estado de executing/scheduled de forma legível
+ *
+ * Formato:
+ *   ---
+ *   Executing
+ *   user-id <id> - command-id <id>
+ *   ...
+ *   ---
+ *   Scheduled
+ *   user-id <id> - command-id <id>
+ *   ...
+ *
+ * Usa write() em vez de printf para evitar buffering issues.
+ * Cada linha é montada num buffer intermédio antes de escrever.
+ *
+ * Argumentos:
+ *   response: query_response_t já recebida do controller
+ */
 static void print_query_result(const query_response_t *response) {
     int i;
     char buf[256];
@@ -135,6 +275,26 @@ static void print_query_result(const query_response_t *response) {
     }
 }
 
+/*
+ * parse_redirection_token: detecta e extrai operador e path de redirecção
+ *
+ * Reconhece redirecções em dois formatos:
+ *   - Separado: "<", ">", "2>" seguido de path no token seguinte
+ *   - Inline: "<path", ">path", "2>path" (path junta ao operador)
+ *
+ * Retorna:
+ *   1: é um operador de redirecção (op e path_inline preenchidos)
+ *   0: não é operador (parse depois de outro token na sequência de argumentos)
+ *
+ * Argumentos:
+ *   token: token atual a analisar
+ *   op: [OUT] pointer para string do operador ("<", ">", "2>")
+ *   path_inline: [OUT] pointer para path já no token (NULL se separado)
+ *
+ * Exemplo:
+ *   parse_redirection_token("<", &op, &path_inline)      -> op="<", path_inline=NULL
+ *   parse_redirection_token(">/tmp/out", &op, &path_inline) -> op=">", path_inline="/tmp/out"
+ */
 static int parse_redirection_token(const char *token, const char **op, const char **path_inline) {
     if (strcmp(token, "<") == 0 || strcmp(token, ">") == 0 || strcmp(token, "2>") == 0) {
         *op = token;
@@ -163,6 +323,32 @@ static int parse_redirection_token(const char *token, const char **op, const cha
     return 0;
 }
 
+/*
+ * parse_command_tokens: divide linha em comandos (separados por |) e redirecções
+ *
+ * Processa lista de tokens cmd_argv e constrói array de parsed_command_t.
+ * Cada comando é separado por token "|".
+ * Dentro de cada comando, redirecções (<, >, 2>) são capturadas.
+ *
+ * Regras:
+ *   - Pipe sem comando antes/depois gera erro (-1)
+ *   - Múltiplas redirecções do mesmo tipo sobrescrevem-se (última vence)
+ *   - Valida limites: <=MAX_PIPE_CMDS pipe stages, <=MAX_CMD_ARGS args por comando
+ *
+ * Argumentos:
+ *   cmd_argc: número de tokens
+ *   cmd_argv: array de tokens
+ *   commands: [OUT] array de parsed_command_t preenchido
+ *   num_commands: [OUT] número de comandos parseados
+ *
+ * Retorna:
+ *   0: sucesso, num_commands preenchido
+ *   -1: erro (pipe vazio, limite excedido, etc.)
+ *
+ * Exemplo:
+ *   Input: ["echo", "hello", ">", "out.txt"]
+ *   Output: 1 comando, commands[0].argv=["echo", "hello", NULL], commands[0].output_file="out.txt"
+ */
 static int parse_command_tokens(int cmd_argc, char **cmd_argv, parsed_command_t commands[], int *num_commands) {
     int i;
     int cmd_idx = 0;
@@ -226,6 +412,29 @@ static int parse_command_tokens(int cmd_argc, char **cmd_argv, parsed_command_t 
     return 0;
 }
 
+/*
+ * apply_redirections: aplica stdin/stdout/stderr redirections a um comando
+ *
+ * Para cada redirecção definida (input_file, output_file, error_file):
+ *   1. Abre ficheiro com flags apropriadas
+ *   2. Redireciona via dup2 para std*_FILENO
+ *   3. Fecha fd temporário
+ *
+ * Semantica:
+ *   - input_file (<): abre com O_RDONLY
+ *   - output_file (>): abre com O_WRONLY | O_CREAT | O_TRUNC (trunca se existir)
+ *   - error_file (2>): abre com O_WRONLY | O_CREAT | O_TRUNC
+ *
+ * Normalmente chamado no processo filho após fork() mas antes de execvp().
+ * Se falhar, retorna -1 (filho efetua _exit(127) após esta chamada).
+ *
+ * Argumentos:
+ *   cmd: comando parseado com paths de redirecção
+ *
+ * Retorna:
+ *   0: sucesso, todas as redirecções aplicadas
+ *   -1: erro ao abrir/dup2
+ */
 static int apply_redirections(const parsed_command_t *cmd) {
     int fd;
 
@@ -274,6 +483,42 @@ static int apply_redirections(const parsed_command_t *cmd) {
     return 0;
 }
 
+/*
+ * run_pipeline: executa pipeline (potencialmente multi-stage com pipes)
+ *
+ * Processa:
+ *   1. Parse de tokens em array de parsed_command_t (separação por |, redirecções)
+ *   2. Para cada comando i:
+ *      - Cria pipe se não for último (para stdout do comando)
+ *      - fork()
+ *      - Filho:
+ *        * Liga stdin ao pipe anterior (se existir)
+ *        * Liga stdout ao pipe seguinte (se existir)
+ *        * Aplica redirecções do próprio comando
+ *        * execvp()
+ *      - Pai:
+ *        * Fecha descritores não usados
+ *   3. Espera todos os filhos com waitpid
+ *   4. Devolve status do último comando
+ *
+ * Semântica importante:
+ *   - O status final devolvido corresponde ao último estágio do pipeline
+ *   - Isto é coerente com comportamento habitual de shells (sem pipefail)
+ *   - Se pipeline falhar em stage intermédio, apenas o último status é reportado
+ *
+ * Erros possíveis:
+ *   - Ficheiro inexistente em redirecção (<)
+ *   - Permissões insuficientes
+ *   - Falhas de dup2/fork/pipe
+ *
+ * Argumentos:
+ *   cmd_argc: número de tokens na linha
+ *   cmd_argv: array de tokens (pode incluir |, <, >, 2>)
+ *
+ * Retorna:
+ *   >= 0: exit status do último comando
+ *   -1: erro fatal (parse inválido)
+ */
 static int run_pipeline(int cmd_argc, char **cmd_argv) {
     parsed_command_t commands[MAX_PIPE_CMDS];
     pid_t pids[MAX_PIPE_CMDS];
@@ -384,6 +629,29 @@ static int run_pipeline(int cmd_argc, char **cmd_argv) {
     return final_status;
 }
 
+/*
+ * run_command_and_notify: executa pipeline e notifica controller do término
+ *
+ * Procedimento:
+ *   1. Imprime mensagem de início
+ *   2. Conta argc dos tokens fornecidos
+ *   3. Executa pipeline via run_pipeline()
+ *   4. Normaliza erro negativo para exit_status=1
+ *   5. Envia REQ_FINISHED ao controller com user_id, command_id e exit_status
+ *   6. Imprime mensagem de fim (ou erro se send_request() falhar)
+ *
+ * Se não conseguir enviar REQ_FINISHED, devolve -1 para indicar falha de comunicação.
+ * Caso contrário, devolve o exit_status original do comando.
+ *
+ * Argumentos:
+ *   user_id: identificador unívoco do utilizador
+ *   command_id: ID atribuído pelo controller (recebido em RESP_ALLOW_EXECUTION)
+ *   cmd_argv: array de argumentos/tokens (já parseados em modo_execute)
+ *
+ * Retorna:
+ *   >= 0: exit_status do comando
+ *   -1: erro ao notificar controller
+ */
 static int run_command_and_notify(int user_id, long command_id, char **cmd_argv) {
     int cmd_argc;
     int exit_status;
@@ -423,10 +691,42 @@ static int run_command_and_notify(int user_id, long command_id, char **cmd_argv)
 }
 
 /*
- * Changes #1, #4, #5:
- *  - Prints "submitted" immediately after sending (no ACK to wait for)
- *  - No command_id generated locally; receives it from controller in response
- *  - Uses simple_response_t instead of response_message_t
+ * mode_execute: submete e executa comando (modo -e)
+ *
+ * Fluxo:
+ *   1. Valida comando não vazio
+ *   2. Cria FIFO privado do runner
+ *   3. Abre FIFO privado com O_RDWR para receber respostas do controller
+ *      (O_RDWR evita EOF se controller não tiver aberto como leitor)
+ *   4. Monta REQ_EXEC com user_id (sem command_id, será atribuído pelo controller)
+ *   5. Envia para controller via send_request()
+ *   6. Entra em loop de espera por simple_response_t:
+ *      - RESP_ALLOW_EXECUTION:
+ *        * Extrai command_id oficial emitido pelo controller
+ *        * Imprime "submitted"
+ *        * Executa comando via run_command_and_notify()
+ *        * Fecha/remove FIFO
+ *        * Retorna status do comando
+ *      - RESP_ERROR:
+ *        * Imprime mensagem de erro vinda do controller
+ *        * Fecha/remove FIFO
+ *        * Retorna -1
+ *      - Outros:
+ *        * Ignora (não deveria receber outros tipos aqui)
+ *
+ * Observação crítica:
+ *   O runner só executa o comando APÓS autorizacao explícita do RESP_ALLOW_EXECUTION.
+ *   Isto implementa o controlo central de paralelismo no controller.
+ *   Se controller estiver cheio ou bloqueado, runner fica à espera neste ponto.
+ *
+ * Argumentos:
+ *   user_id: identificador do utilizador (recebido de CLI em -e <user-id>)
+ *   cmd_argc: número de tokens no comando
+ *   cmd_argv: array de tokens do comando
+ *
+ * Retorna:
+ *   >= 0: exit_status do comando executado
+ *   -1: erro (comando vazio, criação de FIFO, erro do controller, etc.)
  */
 static int mode_execute(int user_id, int cmd_argc, char **cmd_argv) {
     char runner_fifo_path[PATH_MAX];
@@ -505,7 +805,21 @@ static int mode_execute(int user_id, int cmd_argc, char **cmd_argv) {
     }
 }
 
-/* Change #5: mode_query uses query_response_t */
+/*
+ * mode_query: consulta estado actual do controller (modo -c)
+ *
+ * Fluxo:
+ *   1. Cria FIFO privado do runner
+ *   2. Abre FIFO privado com O_RDWR
+ *   3. Envia REQ_QUERY ao controller
+ *   4. Aguarda query_response_t (estrutura grande com listas)
+ *   5. Se tipo correto (RESP_QUERY_RESULT), imprime executing/scheduled
+ *   6. Fecha/remove FIFO
+ *
+ * Retorna:
+ *   0: sucesso (consulta respondida normalmente)
+ *   -1: erro
+ */
 static int mode_query(void) {
     char runner_fifo_path[PATH_MAX];
     int runner_fd;
@@ -549,7 +863,30 @@ static int mode_query(void) {
     return 0;
 }
 
-/* Change #5: mode_shutdown uses simple_response_t */
+/*
+ * mode_shutdown: solicita shutdown graciaco do controller (modo -s)
+ *
+ * Fluxo:
+ *   1. Cria FIFO privado do runner
+ *   2. Abre FIFO privado com O_RDWR
+ *   3. Envia REQ_SHUTDOWN ao controller
+ *   4. Imprime mensagem de progresso
+ *   5. Loop até receber RESP_CONTROLLER_EXITED:
+ *      - Aguarda simple_response_t
+ *      - Se outra resposta, continua loop
+ *      - Se RESP_CONTROLLER_EXITED, break
+ *   6. Fecha/remove FIFO
+ *
+ * Semântica importante:
+ *   - O pedido de shutdown é aceite cedo pelo controller (RESP_SHUTDOWN_ACCEPTED)
+ *   - Mas terminação REAL só ocorre quando nenhum comando ativo nem enfileirado
+ *   - Controller drena fila e executa comandos pendentes antes de sair
+ *   - Quando fila esvaziada, envia RESP_CONTROLLER_EXITED
+ *
+ * Retorna:
+ *   0: sucesso
+ *   -1: erro
+ */
 static int mode_shutdown(void) {
     char runner_fifo_path[PATH_MAX];
     int runner_fd;
@@ -599,6 +936,22 @@ static int mode_shutdown(void) {
     return 0;
 }
 
+/*
+ * parse_user_id: valida e converte string user-id para inteiro
+ *
+ * Usa strtol com validação completa:
+ *   - Verifica errno (overflow)
+ *   - Garante que toda a string foi consumida (endptr == end)
+ *   - Valida range [0, INT_MAX]
+ *
+ * Argumentos:
+ *   value: string a converter
+ *   user_id: [OUT] inteiro convertido
+ *
+ * Retorna:
+ *   0: sucesso
+ *   -1: erro (not a number, overflow, etc.)
+ */
 static int parse_user_id(const char *value, int *user_id) {
     char *endptr;
     long parsed;
@@ -616,6 +969,32 @@ static int parse_user_id(const char *value, int *user_id) {
     return 0;
 }
 
+/*
+ * tokenize_command_args: une argv em string única e retokeniza por whitespace
+ *
+ * Procedimento:
+ *   1. Junta todos argv[i] em string única, separados por espaço
+ *   2. Validação de tamanho total (MAX_CMD_LINE)
+ *   3. Chamada strtok para dividir por espaço/tab
+ *   4. Devolve array de tokens e contagem
+ *
+ * Limitação conhecida:
+ *   - Não suporta quoting avançado (aspas escapadas, backslash semântico de shell, etc.)
+ *   - Tokenização é simples: apenas split por whitespace
+ *   - Para shell completo, usar sistema externo
+ *
+ * Argumentos:
+ *   cmd_argc: número de argumentos em cmd_argv
+ *   cmd_argv: argumentos a juntar
+ *   cmd_buf: buffer temporário onde escrever string única
+ *   buf_len: tamanho de cmd_buf
+ *   tokens: [OUT] array de pointers para tokens
+ *   max_tokens: tamanho de tokens array
+ *
+ * Retorna:
+ *   > 0: número de tokens
+ *   -1: erro (comando muito longo)
+ */
 static int tokenize_command_args(int cmd_argc, char **cmd_argv,
                                   char *cmd_buf, size_t buf_len,
                                   char **tokens, int max_tokens) {
@@ -647,6 +1026,25 @@ static int tokenize_command_args(int cmd_argc, char **cmd_argv,
     return count;
 }
 
+/*
+ * run_runner: dispatcher principal do runner
+ *
+ * Parseia argumentos de CLI e delega para modo apropriado:
+ *   -e <user-id> <command> [args...]: Submete e executa comando
+ *   -c                               : Consulta estado (executing/scheduled)
+ *   -s                               : Pede shutdown do controller
+ *
+ * Validações:
+ *   - Modo -e: valida user_id numérico
+ *   - Modo -e: tokeniza comando via tokenize_command_args
+ *
+ * Argumentos:
+ *   argc, argv: line arguments
+ *
+ * Retorna:
+ *   0: sucesso
+ *   1: erro de utilização ou falha interna
+ */
 int run_runner(int argc, char *argv[]) {
     int user_id;
 
@@ -698,3 +1096,114 @@ int run_runner(int argc, char *argv[]) {
             52);
     return 1;
 }
+
+/*
+ * ============================================================================
+ * FLUXOS COMPLETOS DE VIDA
+ * ============================================================================
+ *
+ * FLUXO 1: Modo -e (Submissão e execução)
+ * ----------------------------------------
+ * 1. runner cria FIFO privado (/tmp/so_g92_runner_<pid>)
+ * 2. runner envia REQ_EXEC para controller via global FIFO
+ *    - message contém: type=REQ_EXEC, runner_pid, user_id
+ *    - command_id NÃO é definido (será gerado pelo controller)
+ * 3. controller recebe REQ_EXEC:
+ *    - gera command_id único e monotónico
+ *    - atribui timestamp de rececao
+ *    - enfileira em scheduled[] se houver espaço
+ *    - devolve erro se fila cheia
+ * 4. controller scheduler função:
+ *    - verifica se há espaço em executing (< max_parallel)
+ *    - escolhe próximo job de scheduled[]
+ *      * FIFO: sempre index 0
+ *      * FAIR: seleciona user com menos despachos (fairness)
+ *    - move para executing
+ *    - envia RESP_ALLOW_EXECUTION(command_id) ao runner correto
+ * 5. runner recebe RESP_ALLOW_EXECUTION:
+ *    - extrai command_id oficial
+ *    - imprime "submitted"
+ *    - executa pipeline (run_pipeline)
+ *      * parsing de tokens: divide por |, extrai < > 2>
+ *      * cria pipes entre estágios
+ *      * fork cada estágio
+ *      * aplica redirecções dup2
+ *      * execvp executa cada comando
+ *      * pai espera todos com waitpid, devolve status do último
+ * 6. runner envia REQ_FINISHED ao controller:
+ *    - inclui command_id (para correlação), exit_status, runner_pid
+ * 7. controller recebe REQ_FINISHED:
+ *    - procura comando em executing[]
+ *    - calcula duração (current_time - submitted_at)
+ *    - escreve log em tmp/history.log
+ *    - remove de executing
+ *    - chama schedule_dispatch para autorizar próximo job da fila
+ *
+ * FLUXO 2: Modo -c (Consulta)
+ * ---------------------------
+ * 1. runner envia REQ_QUERY para controller
+ * 2. controller recebe REQ_QUERY:
+ *    - tira snapshot de executing[] e scheduled[]
+ *    - constrói query_response_t com lists de command_info_t
+ * 3. controller envia query_response_t (grande, até 3KB)
+ * 4. runner recebe e imprime:
+ *    --- Executing
+ *    user-id <id> - command-id <id>
+ *    ...
+ *    --- Scheduled
+ *    user-id <id> - command-id <id>
+ *    ...
+ *
+ * FLUXO 3: Modo -s (Shutdown)
+ * ---------------------------
+ * 1. runner envia REQ_SHUTDOWN para controller
+ * 2. controller recebe REQ_SHUTDOWN:
+ *    - marca shutdown_requested = 1
+ *    - envia RESP_SHUTDOWN_ACCEPTED
+ *    - para de aceitar novos REQ_EXEC (futuros rejeitados com erro)
+ * 3. controller scheduler:
+ *    - continua despachando jobs de scheduled[] enquanto houver
+ *    - quando scheduled[] fica vazia, aguarda executing[] esvaziar
+ * 4. controller event loop verifica exit condition:
+ *    - if (shutdown_requested && executing_count == 0 && scheduled_count == 0)
+ *       { envia RESP_CONTROLLER_EXITED a todos os runners pending }
+ * 5. runner recebe RESP_CONTROLLER_EXITED:
+ *    - termina
+ *
+ *
+ * DECISÕES DE DESIGN IMPORTANTES
+ * ==============================
+ *
+ * 1. Command ID Assignment
+ *    - Centralizado no controller
+ *    - Garante unicidade global e ordem de chegada observável
+ *    - Alternativa (runner assign): problema com PIDs reutilizados, falta de ordem
+ *
+ * 2. Timing Measurement
+ *    - Controller marca "submitted_at" na rececao (não no runner)
+ *    - Rácio: clock do controller é origem de verdade
+ *    - Alternativa: runner envia timestamp -> problema com clock skew
+ *
+ * 3. Response Protocol Split (simple vs query)
+ *    - Respostas simples (~140B) para exec/shutdown/error
+ *    - Respostas grandes (~3KB) apenas para query
+ *    - Rácio: otimiza uso de FIFO, reduz latência para ops normais
+ *
+ * 4. O_RDWR on runner FIFO
+ *    - open(..., O_RDWR) previne EOF quando controller escreve e fecha
+ *    - Alternativa (O_RDONLY): read() retorna 0 em EOF, precisa reabertura
+ *    - Semântica: runner fica aberto como escritor "fictício" para evitar EOF
+ *
+ * 5. Fairness Algorithm
+ *    - Per-user dispatch count (histograma)
+ *    - Seleciona user com menor count (tie-break por FIFO)
+ *    - Rácio: simples O(n) em MAX_USERS, evita starvation
+ *    - NÃO é round-robin estrito (que exigiria estado por-user de "última posição")
+ *
+ * 6. Pipeline Execution
+ *    - Direct fork/pipe/execvp (sem shell)
+ *    - Vantages: controlo, segurança, velocidade
+ *    - Limitações: parsing básico (sem quoting de shell)
+ *    - Status devolvido: apenas do último pipe stage (coerente com shells)
+ */
+
