@@ -1,12 +1,32 @@
 #ifndef COMMON_H
 #define COMMON_H
 
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <unistd.h>
+
+
 #include <sys/time.h>
 #include <limits.h>
 #include <sys/types.h>
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
+
+
+#define MAX_PIPE_CMDS 16
+#define MAX_CMD_ARGS 64
+#define MAX_CMD_LINE 4096
+
+
+
+
 #endif
 
 // nome do FIFO global de pedidos do runner para o controller
@@ -96,6 +116,15 @@ typedef struct {
     command_info_t executing[MAX_QUEUE_ITEMS];
     command_info_t scheduled[MAX_QUEUE_ITEMS];
 } query_response_t;
+
+typedef struct {
+    char *argv[MAX_CMD_ARGS];
+    int argc;
+    char *input_file;
+    char *output_file;
+    char *error_file;
+} parsed_command_t;
+
 
 int run_controller(int max_parallel, const char *sched_policy);
 int run_runner(int argc, char *argv[]);
