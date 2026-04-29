@@ -1,113 +1,6 @@
-/*
- * runner.c - Cliente de execução de comandos
- *
- * O runner é o cliente que:
- * 1. Submete pedidos de execução ao controller
- * 2. Aguarda autorização para executar (para respeitar limite de paralelismo)
- * 3. Executa comandos (com suporte a pipes | e redireções <, >, 2>)
- * 4. Notifica o controller quando a execução termina
- *
- * Comunicação IPC:
- * - FIFO Global: /tmp/so_g92_requests (runner -> controller para enviar pedidos)
- * - FIFO Privado: /tmp/so_g92_runner_<pid> (controller -> runner para enviar respostas)
- *
- * Modos de funcionamento:
- * -e <user-id> <command> [args...]  : submete e executa comando
- * -c                                  : consulta estado de executing/scheduled
- * -s                                  : pede shutdown do controller
- */
-
 #include "common.h"
-
-/*
- * Representa um comando individual numa pipeline (potencialmente separado por |).
- * Armazena:
- * - argv: array de argumentos (programa + argumentos)
- * - argc: número de argumentos
- * - input_file/output_file/error_file: ficheiros de redireção (se houver)
- */
-
-/*
- * open_fifo: wrapper de open com perror
- *
- * Abre um FIFO (ou qualquer ficheiro) com flags especificadas.
- * Se falhar, imprime mensagem de erro com perror() e devolve -1.
- *
- * Argumentos:
- *   path: caminho do FIFO
- *   flags: flags de abertura (O_RDONLY, O_WRONLY, O_RDWR, etc.)
- *
- * Retorna:
- *   > 0: file descriptor aberto com sucesso
- *   -1: erro (errno definido)
- */
-static int open_fifo(const char *path, int flags) {
-    int fd = open(path, flags);
-    if (fd < 0) {
-        perror("open fifo");
-    }
-    return fd;
-}
-
-/*
- * build_runner_fifo_path: gera caminho privado do FIFO para este runner
- *
- * Cada runner tem um FIFO privado único identificado pelo seu PID.
- * O controller usa este caminho para enviar respostas individuais.
- *
- * Argumentos:
- *   pid: PID do runner
- *   buffer: where to write path
- *   buffer_len: size of buffer
- *
- * Exemplo: /tmp/so_g92_runner_12345 para PID=12345
- */
-static void build_runner_fifo_path(pid_t pid, char *buffer, size_t buffer_len) {
-    snprintf(buffer, buffer_len, RUNNER_FIFO_TEMPLATE, (int)pid);
-}
-
-/*
- * send_request: envia pedido ao controller via FIFO global
- *
- * Abre FIFO global do controller com O_WRONLY | O_NONBLOCK.
- * A flag O_NONBLOCK evita bloqueio indefinido se controller não estiver a ouvir.
- * Comportamento:
- *   - ENXIO/ENOENT: controller não está ativo (erro específico do utilizador)
- *   - Outros: erro genérico (reportado com perror)
- *
- * Escreve a estrutura request_message_t completa atomicamente (espera-se que caiba em PIPE_BUF).
- * Valida tamanho escrito para detetar truncamentos.
- *
- * Argumentos:
- *   request: apointer para request_message_t preenchido
- *
- * Retorna:
- *   0: sucesso
- *   -1: erro (controller não ativo ou falha de escrita)
- */
-static int send_request(const request_message_t *request) {
-    int request_fd;
-    ssize_t n;
-
-    request_fd = open(REQUEST_FIFO_PATH, O_WRONLY | O_NONBLOCK);
-    if (request_fd < 0) {
-        if (errno == ENXIO || errno == ENOENT) {
-            write(STDERR_FILENO, "runner: controller is not running\n", 33);
-        } else {
-            perror("open request fifo");
-        }
-        return -1;
-    }
-
-    n = write(request_fd, request, sizeof(*request));
-    close(request_fd);
-
-    if (n != (ssize_t)sizeof(*request)) {
-        perror("write request fifo");
-        return -1;
-    }
-    return 0;
-}
+#include "ipc.h"
+#include "parser.h"
 
 /*
  * create_runner_fifo: cria ou recria FIFO privado para respostas do controller
@@ -521,7 +414,7 @@ static int run_command_and_notify(int user_id, long command_id, char **cmd_argv)
     finished.command_id = command_id;
     finished.exit_status = exit_status;
 
-    if (send_request(&finished) != 0) {
+    if (send_request_message(&finished) != 0) {
         return -1;
     }
 
@@ -602,7 +495,7 @@ static int mode_execute(int user_id, int cmd_argc, char **cmd_argv) {
     request.user_id = user_id;
     /* Change #4: no command_id set — controller assigns it */
 
-    if (send_request(&request) != 0) {
+    if (send_request_message(&request) != 0) {
         close(runner_fd);
         unlink(runner_fifo_path);
         return -1;
@@ -685,7 +578,7 @@ static int mode_query(void) {
     request.type = REQ_QUERY;
     request.runner_pid = getpid();
 
-    if (send_request(&request) != 0) {
+    if (send_request_message(&request) != 0) {
         close(runner_fd);
         unlink(runner_fifo_path);
         return -1;
@@ -752,7 +645,7 @@ static int mode_shutdown(void) {
     request.type = REQ_SHUTDOWN;
     request.runner_pid = getpid();
 
-    if (send_request(&request) != 0) {
+    if (send_request_message(&request) != 0) {
         close(runner_fd);
         unlink(runner_fifo_path);
         return -1;
@@ -776,39 +669,6 @@ static int mode_shutdown(void) {
 
     close(runner_fd);
     unlink(runner_fifo_path);
-    return 0;
-}
-
-/*
- * parse_user_id: valida e converte string user-id para inteiro
- *
- * Usa strtol com validação completa:
- *   - Verifica errno (overflow)
- *   - Garante que toda a string foi consumida (endptr == end)
- *   - Valida range [0, INT_MAX]
- *
- * Argumentos:
- *   value: string a converter
- *   user_id: [OUT] inteiro convertido
- *
- * Retorna:
- *   0: sucesso
- *   -1: erro (not a number, overflow, etc.)
- */
-static int parse_user_id(const char *value, int *user_id) {
-    char *endptr;
-    long parsed;
-
-    errno = 0;
-    parsed = strtol(value, &endptr, 10);
-    if (errno != 0 || endptr == value || *endptr != '\0') {
-        return -1;
-    }
-    if (parsed < 0 || parsed > INT_MAX) {
-        return -1;
-    }
-
-    *user_id = (int)parsed;
     return 0;
 }
 

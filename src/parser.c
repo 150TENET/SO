@@ -1,4 +1,4 @@
-#include "include/common.h"
+#include "parser.h"
 
 /*
  * parse_command_tokens: divide linha em comandos (separados por |) e redirecções
@@ -26,7 +26,7 @@
  *   Input: ["echo", "hello", ">", "out.txt"]
  *   Output: 1 comando, commands[0].argv=["echo", "hello", NULL], commands[0].output_file="out.txt"
  */
-static int parse_command_tokens(int cmd_argc, char **cmd_argv, parsed_command_t commands[], int *num_commands) {
+int parse_command_tokens(int cmd_argc, char **cmd_argv, parsed_command_t commands[], int *num_commands) {
     int i;
     int cmd_idx = 0;
 
@@ -110,7 +110,7 @@ static int parse_command_tokens(int cmd_argc, char **cmd_argv, parsed_command_t 
  *   parse_redirection_token("<", &op, &path_inline)      -> op="<", path_inline=NULL
  *   parse_redirection_token(">/tmp/out", &op, &path_inline) -> op=">", path_inline="/tmp/out"
  */
-static int parse_redirection_token(const char *token, const char **op, const char **path_inline) {
+int parse_redirection_token(const char *token, const char **op, const char **path_inline) {
     if (strcmp(token, "<") == 0 || strcmp(token, ">") == 0 || strcmp(token, "2>") == 0) {
         *op = token;
         *path_inline = NULL;
@@ -156,7 +156,7 @@ static int parse_redirection_token(const char *token, const char **op, const cha
  *   0: sucesso
  *   -1: erro (not a number, overflow, etc.)
  */
-static int parse_user_id(const char *value, int *user_id) {
+int parse_user_id(const char *value, int *user_id) {
     char *endptr;
     long parsed;
 
@@ -200,9 +200,9 @@ static int parse_user_id(const char *value, int *user_id) {
  *   > 0: número de tokens
  *   -1: erro (comando muito longo)
  */
-static int tokenize_command_args(int cmd_argc, char **cmd_argv,
-                                  char *cmd_buf, size_t buf_len,
-                                  char **tokens, int max_tokens) {
+int tokenize_command_args(int cmd_argc, char **cmd_argv,
+                          char *cmd_buf, size_t buf_len,
+                          char **tokens, int max_tokens) {
     size_t pos = 0;
     int i;
     char *tok;

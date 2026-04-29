@@ -1,22 +1,5 @@
-/*
- * controller.c - Orquestrador central de execucoes concorrentes
- *
- * O controller eh o servidor que:
- *   1. Recebe pedidos de multiplos runners via FIFO global
- *   2. Classifica comandos em fila de espera (scheduled)
- *   3. Aplica politica de escalonamento (FIFO ou FAIR)
- *   4. Autoriza execucao quando recursos ficam livres
- *   5. Recebe notificacao de conclusao e liberta recursos
- *   6. Implementa logging e shutdown gracioso
- *
- * Arquitetura:
- *   - Single-threaded: processa pedidos sequencialmente
- *   - Asincronismo via FIFO: controller autoriza, runner executa em paralelo
- *   - Estado central: garante consistencia
- *   - Sem mutexes: apenas um processo escreve state
- */
-
 #include "common.h"
+#include "ipc.h"
 
 #define MAX_USERS 256
 
@@ -117,26 +100,6 @@ static int create_fifo_if_needed(const char *path) {
 }
 
 /*
- * open_fifo: wrapper de open com perror automatico.
- * Retorna: fd>0=sucesso, -1=erro (com errno setado)
- */
-static int open_fifo(const char *path, int flags) {
-    int fd = open(path, flags);
-    if (fd < 0) {
-        perror("open fifo");
-    }
-    return fd;
-}
-
-/*
- * build_runner_fifo_path: constroi caminho /tmp/so_g92_runner_<pid>.
- * Usa snprintf com RUNNER_FIFO_TEMPLATE (macro definida em common.h).
- */
-static void build_runner_fifo_path(pid_t pid, char *buffer, size_t buffer_len) {
-    snprintf(buffer, buffer_len, RUNNER_FIFO_TEMPLATE, (int)pid);
-}
-
-/*
  * elapsed_seconds: calcula duracao em segundos entre dois timeval.
  * Utilizado em log_finished_command para registar tempo de execucao.
  * Retorna: double com ate 6 casas decimais (microsegundo)
@@ -145,56 +108,6 @@ static double elapsed_seconds(const struct timeval *start, const struct timeval 
     double seconds = (double)(end->tv_sec - start->tv_sec);
     double useconds = (double)(end->tv_usec - start->tv_usec) / 1000000.0;
     return seconds + useconds;
-}
-
-/* send_simple_to_runner: envia resposta simples (~140B) a runner especifico.
- * Abre FIFO privado, escreve simple_response_t, fecha.
- * Retorna: 0=sucesso, -1=erro
- */
-static int send_simple_to_runner(pid_t runner_pid, const simple_response_t *response) {
-    char fifo_path[4096];
-    int fifo_fd;
-    ssize_t n;
-
-    build_runner_fifo_path(runner_pid, fifo_path, sizeof(fifo_path));
-    fifo_fd = open_fifo(fifo_path, O_WRONLY);
-    if (fifo_fd < 0) {
-        return -1;
-    }
-
-    n = write(fifo_fd, response, sizeof(*response));
-    close(fifo_fd);
-
-    if (n != (ssize_t)sizeof(*response)) {
-        perror("write runner fifo");
-        return -1;
-    }
-    return 0;
-}
-
-/* send_query_to_runner: envia resposta de consulta (ate ~3KB) a runner especifico.
- * Identico a send_simple_to_runner mas para query_response_t (maior).
- * Retorna: 0=sucesso, -1=erro
- */
-static int send_query_to_runner(pid_t runner_pid, const query_response_t *response) {
-    char fifo_path[4096];
-    int fifo_fd;
-    ssize_t n;
-
-    build_runner_fifo_path(runner_pid, fifo_path, sizeof(fifo_path));
-    fifo_fd = open_fifo(fifo_path, O_WRONLY);
-    if (fifo_fd < 0) {
-        return -1;
-    }
-
-    n = write(fifo_fd, response, sizeof(*response));
-    close(fifo_fd);
-
-    if (n != (ssize_t)sizeof(*response)) {
-        perror("write runner fifo");
-        return -1;
-    }
-    return 0;
 }
 
 /* remove_scheduled_at: remove e devolve comando de scheduled[] por indice.
@@ -380,7 +293,7 @@ static int send_query_result(pid_t runner_pid, const controller_state_t *state) 
         response.scheduled[i].command_id = state->scheduled[i].command_id;
     }
 
-    return send_query_to_runner(runner_pid, &response);
+    return send_query_response_message(runner_pid, &response);
 }
 
 /* send_simple_response: constroi simple_response_t com seguranca e envia.
@@ -397,7 +310,7 @@ static int send_simple_response(pid_t runner_pid, response_type_t type, long com
         strncpy(response.error_message, error_message, sizeof(response.error_message) - 1);
     }
 
-    return send_simple_to_runner(runner_pid, &response);
+    return send_simple_response_message(runner_pid, &response);
 }
 
 /* schedule_dispatch: nucleo do algoritmo de escalonamento.

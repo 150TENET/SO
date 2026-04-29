@@ -9,6 +9,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 
@@ -18,16 +19,11 @@
 
 #ifndef PATH_MAX
 #define PATH_MAX 4096
-
+#endif
 
 #define MAX_PIPE_CMDS 16
 #define MAX_CMD_ARGS 64
 #define MAX_CMD_LINE 4096
-
-
-
-
-#endif
 
 // nome do FIFO global de pedidos do runner para o controller
 #define REQUEST_FIFO_PATH "/tmp/so_g92_requests"

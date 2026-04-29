@@ -10,10 +10,10 @@ runner: bin/runner
 folders:
 	@mkdir -p src include obj bin tmp
 
-bin/controller: obj/controller.o obj/controller_main.o
+bin/controller: obj/controller.o obj/controller_main.o obj/ipc.o
 	$(CC) $(LDFLAGS) $^ -o $@
 
-bin/runner: obj/runner.o obj/runner_main.o
+bin/runner: obj/runner.o obj/runner_main.o obj/ipc.o obj/parser.o
 	$(CC) $(LDFLAGS) $^ -o $@
 
 obj/%.o: src/%.c
