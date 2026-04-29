@@ -48,7 +48,6 @@ typedef enum {
     REQ_FINISHED
 } request_type_t;
 
-
 typedef struct {
     // tipo de pedido (REQ_EXEC, REQ_QUERY, etc.)
     request_type_t type;
@@ -64,7 +63,6 @@ typedef struct {
 
 /* ---------- Response types (controller -> runner) ---------- */
 
-
 typedef enum {
     // runner autorizado a executar.
     RESP_ALLOW_EXECUTION = 1,
@@ -77,22 +75,6 @@ typedef enum {
     // erro funcional/protocolar.
     RESP_ERROR
 } response_type_t;
-
-/*
-1. simple_response_t
-
-- type
-- command_id
-- error_message[128]
-
-2. query_response_t
-
-- type
-- executing_count
-- scheduled_count
-- executing[MAX_QUEUE_ITEMS] de command_info_t (user_id, command_id)
-- scheduled[MAX_QUEUE_ITEMS] de command_info_t
-*/
 
 typedef struct {
     response_type_t type;
@@ -121,8 +103,7 @@ typedef struct {
     char *error_file;
 } parsed_command_t;
 
-
-int run_controller(int max_parallel, const char *sched_policy);
+int run_controller(int argc, char *argv[]);
 int run_runner(int argc, char *argv[]);
 
 #endif

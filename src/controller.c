@@ -456,22 +456,32 @@ Fecho:
 - close(request_fd)
 - unlink(REQUEST_FIFO_PATH)
  */
-int run_controller(int max_parallel, const char *sched_policy) {
+int run_controller(int argc, char *argv[]) {
+    char *endptr;
+    long max_parallel;
+    const char *sched_policy;
     int request_fd;
     controller_state_t state;
 
-    if (max_parallel <= 0) {
-        write(STDERR_FILENO, "controller: parallel-commands must be >= 1\n", 44);
-        return -1;
+    if (argc != 3) {
+        write(STDERR_FILENO, "Usage: ./controller <parallel-commands> <sched-policy>\n", 56);
+        return 1;
     }
 
+    max_parallel = strtol(argv[1], &endptr, 10);
+    if (endptr == argv[1] || *endptr != '\0' || max_parallel <= 0) {
+        write(STDERR_FILENO, "controller: invalid parallel-commands\n", 38);
+        return 1;
+    }
+
+    sched_policy = argv[2];
     if (strcmp(sched_policy, "fifo") != 0 && strcmp(sched_policy, "fair") != 0) {
         write(STDERR_FILENO, "controller: supported policies are 'fifo' and 'fair'\n", 52);
-        return -1;
+        return 1;
     }
 
     memset(&state, 0, sizeof(state));
-    state.max_parallel = max_parallel;
+    state.max_parallel = (int)max_parallel;
     state.shutdown_runner_pid = -1;
     state.last_dispatched_user = -1;
     state.policy = (strcmp(sched_policy, "fair") == 0) ? SCHED_FAIR : SCHED_FIFO;

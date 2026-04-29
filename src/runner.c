@@ -563,6 +563,7 @@ static int mode_query(void) {
     query_response_t response;
 
     if (create_runner_fifo(runner_fifo_path, sizeof(runner_fifo_path)) != 0) {
+        write(STDERR_FILENO, "runner: failed to create FIFO\n", 31);
         return -1;
     }
 
@@ -570,6 +571,7 @@ static int mode_query(void) {
      * connected, preventing read() from returning EOF (0). */
     runner_fd = open_fifo(runner_fifo_path, O_RDWR);
     if (runner_fd < 0) {
+        write(STDERR_FILENO, "runner: failed to open FIFO\n", 29);
         unlink(runner_fifo_path);
         return -1;
     }
@@ -579,12 +581,14 @@ static int mode_query(void) {
     request.runner_pid = getpid();
 
     if (send_request_message(&request) != 0) {
+        write(STDERR_FILENO, "runner: failed to send query request\n", 37);
         close(runner_fd);
         unlink(runner_fifo_path);
         return -1;
     }
 
     if (wait_query_response(&response, runner_fd) != 0) {
+        write(STDERR_FILENO, "runner: failed to receive query response\n", 41);
         close(runner_fd);
         unlink(runner_fifo_path);
         return -1;
@@ -592,6 +596,8 @@ static int mode_query(void) {
 
     if (response.type == RESP_QUERY_RESULT) {
         print_query_result(&response);
+    } else {
+        write(STDERR_FILENO, "runner: invalid query response type\n", 36);
     }
 
     close(runner_fd);
@@ -730,6 +736,12 @@ int run_runner(int argc, char *argv[]) {
     }
 
     if (strcmp(argv[1], "-c") == 0) {
+        if (argc != 2) {
+            write(STDERR_FILENO,
+                  "Usage: ./runner -c\n",
+                  19);
+            return 1;
+        }
         return mode_query();
     }
 
