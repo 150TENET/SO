@@ -110,6 +110,25 @@ static double elapsed_seconds(const struct timeval *start, const struct timeval 
     return seconds + useconds;
 }
 
+static void debug_print_state(const char *event, const controller_state_t *state) {
+    int i;
+
+    printf("[controller] %s | executing=%d scheduled=%d shutdown=%d\n",
+           event,
+           state->executing_count,
+           state->scheduled_count,
+           state->shutdown_requested);
+
+    for (i = 0; i < state->executing_count; i++) {
+        printf("[controller]   running runner=%d user=%d command=%ld\n",
+               (int)state->executing[i].runner_pid,
+               state->executing[i].user_id,
+               state->executing[i].command_id);
+    }
+
+    fflush(stdout);
+}
+
 /* remove_scheduled_at: remove e devolve comando de scheduled[] por indice.
  * Faz shift dos elementos a direita. Complexidade: O(n).
  * Retorna: 0=sucesso, -1=erro (indice invalido)
@@ -352,6 +371,7 @@ static int schedule_dispatch(controller_state_t *state) {
             state->last_dispatched_user = command.user_id;
             /* Change #3: track dispatch count for round-robin */
             increment_user_dispatch(state, command.user_id);
+            debug_print_state("dispatched command", state);
         }
     }
     return 0;
@@ -387,6 +407,7 @@ static int handle_exec_request(controller_state_t *state, const request_message_
     gettimeofday(&command.submitted_at, NULL);
 
     state->scheduled[state->scheduled_count++] = command;
+    debug_print_state("received exec request", state);
 
     /* Change #1: no ACK sent — go straight to dispatch */
     return schedule_dispatch(state);
@@ -407,6 +428,7 @@ static int handle_finished_request(controller_state_t *state, const request_mess
 
     log_finished_command(&state->executing[idx], request->exit_status);
     remove_executing_at(state, idx);
+    debug_print_state("command finished", state);
     return schedule_dispatch(state);
 }
 
@@ -532,6 +554,7 @@ int run_controller(int argc, char *argv[]) {
         case REQ_SHUTDOWN:
             state.shutdown_requested = 1;
             state.shutdown_runner_pid = request.runner_pid;
+            debug_print_state("shutdown requested", &state);
             send_simple_response(request.runner_pid, RESP_SHUTDOWN_ACCEPTED, 0, NULL);
             break;
         case REQ_FINISHED:
