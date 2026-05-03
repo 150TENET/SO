@@ -5,12 +5,17 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 CONTROLLER="$ROOT_DIR/bin/controller"
 RUNNER="$ROOT_DIR/bin/runner"
-RESULTS="$ROOT_DIR/tests/results.csv"
+RESULTS="$ROOT_DIR/tmp/results.csv"
 
 cleanup_ipc() {
   pkill -f "$CONTROLLER" >/dev/null 2>&1 || true
   pkill -f "$RUNNER" >/dev/null 2>&1 || true
   rm -f /tmp/so_g92_requests /tmp/so_g92_runner_* || true
+}
+
+build_project() {
+  make clean > /dev/null
+  make > /dev/null
 }
 
 run_case() {
@@ -108,6 +113,8 @@ run_case_mixed() {
 }
 
 echo "scenario,policy,parallel,commands,wall_seconds,avg_duration,max_duration" > "$RESULTS"
+
+build_project
 
 run_case fifo 1 fifo_p1
 run_case fifo 2 fifo_p2

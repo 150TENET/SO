@@ -1,7 +1,0 @@
-scenario,policy,parallel,commands,wall_seconds,avg_duration,max_duration
-fifo_p1,fifo,1,4,6.027,4.258,6.013
-fifo_p2,fifo,2,4,3.021,2.505,3.008
-fair_p1,fair,1,4,6.046,4.011,6.020
-fair_p2,fair,2,4,3.017,2.504,3.006
-fifo_mixed_p2,fifo,2,6,5.024,3.172,5.005
-fair_mixed_p2,fair,2,6,5.021,3.172,5.007

@@ -1,102 +1,150 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
-echo "Limpar estado antigo e matar processos pendentes..."
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+CONTROLLER="$ROOT_DIR/bin/controller"
+RUNNER="$ROOT_DIR/bin/runner"
+
+cleanup_ipc() {
+	pkill -f "$CONTROLLER" >/dev/null 2>&1 || true
+	pkill -f "$RUNNER" >/dev/null 2>&1 || true
+	rm -f /tmp/so_g92_requests /tmp/so_g92_runner_* || true
+}
+
+assert_contains() {
+	local needle="$1"
+	local haystack_file="$2"
+
+	if ! grep -Fq "$needle" "$haystack_file"; then
+		echo "[FAIL] expected to find: $needle" >&2
+		echo "--- file: $haystack_file ---" >&2
+		cat "$haystack_file" >&2
+		exit 1
+	fi
+}
+
+assert_file_equals() {
+	local expected="$1"
+	local file_path="$2"
+
+	if [[ "$(cat "$file_path")" != "$expected" ]]; then
+		echo "[FAIL] unexpected content in $file_path" >&2
+		echo "expected: $expected" >&2
+		echo "actual:" >&2
+		cat "$file_path" >&2
+		exit 1
+	fi
+}
+
+cleanup_ipc
 make clean > /dev/null
 make > /dev/null
-pkill -f "controller" 2>/dev/null
-pkill -f "runner" 2>/dev/null
-rm -f /tmp/so_g92* tmp/history.log
+rm -f "$ROOT_DIR/tmp/history.log" "$ROOT_DIR/tests/results.csv"
+trap 'cleanup_ipc' EXIT
 
-echo -e "\n========================================="
-echo "1. Iniciar o Controller (2 em paralelo, FAIR)"
 echo "========================================="
-./controller 2 fair &
-CONTROLLER_PID=$!
-sleep 1 # Dar tempo para o controller iniciar
-
-echo -e "\n========================================="
-echo "2. Teste Básico e Aspas (Fix de Command Line)"
+echo "1. Iniciar o controller"
 echo "========================================="
-./runner -e 1 echo "Teste basico concluido"
-./runner -e 1 "echo Teste com aspas concluido"
-
-echo -e "\n========================================="
-echo "3. Teste Redirecionamentos (< e >) e Pipes (|)"
-echo "========================================="
-echo -e "linha 1\nlinha 2\nlinha 3" > tmp/teste_linhas.txt
-echo "A correr: wc -l < tmp/teste_linhas.txt > tmp/resultado_wc.txt"
-./runner -e 4 "wc -l < tmp/teste_linhas.txt > tmp/resultado_wc.txt"
-echo "Resultado wc (deve ser 3):"
-cat tmp/resultado_wc.txt
-
-echo -e "\nA correr Pipe: ls -la / | grep tmp | wc -l"
-./runner -e 2 "ls -la / | grep tmp | wc -l"
-
-echo -e "\n========================================="
-echo "4. Teste de Redireção de Erros (2>)"
-echo "========================================="
-echo "A correr: ls ficheiro_nao_existe 2> tmp/erros_ls.txt"
-./runner -e 5 "ls ficheiro_nao_existe 2> tmp/erros_ls.txt"
-echo "Conteúdo de erros_ls.txt:"
-cat tmp/erros_ls.txt
-
-echo -e "\n========================================="
-echo "5. Teste da Query -c (Estado Executing/Scheduled)"
-echo "========================================="
-echo "Vamos lançar 3 comandos de 'sleep 2'. O máximo é 2 em paralelo, logo 1 ficará em Schedule."
-./runner -e 1 "sleep 2" &
-P1=$!
-./runner -e 2 "sleep 2" &
-P2=$!
-./runner -e 3 "sleep 2" &
-P3=$!
-sleep 0.5 # Deixa os comandos chegarem ao controller
-
-echo -e "Fazendo QUERY ao estado (-c):"
-./runner -c
-
-echo "Esperando que os sleeps terminem..."
-wait $P1 $P2 $P3
-
-echo -e "\n========================================="
-echo "6. Teste de Escalonamento FAIR"
-echo "========================================="
-echo "Encerrando o controller antigo (-s)..."
-./runner -s
-wait $CONTROLLER_PID 2>/dev/null
-
-echo "Iniciando novo controller (capacidade 1, FAIR)..."
-./controller 1 fair &
+"$CONTROLLER" 2 fair > "$ROOT_DIR/tmp/controller.out" 2> "$ROOT_DIR/tmp/controller.err" &
 CONTROLLER_PID=$!
 sleep 1
 
-echo "A empilhar comandos na fila de espera..."
-./runner -e 9 "sleep 3" & # O primeiro entra logo e pendura o controller
+echo "========================================="
+echo "2. Execução simples e mensagem submitted/executing/finished"
+echo "========================================="
+SIMPLE_OUT="$ROOT_DIR/tmp/simple.out"
+"$RUNNER" -e 1 echo "Teste basico concluido" > "$SIMPLE_OUT" 2>&1
+assert_contains "[runner] command" "$SIMPLE_OUT"
+assert_contains "submitted" "$SIMPLE_OUT"
+assert_contains "executing command" "$SIMPLE_OUT"
+assert_contains "Teste basico concluido" "$SIMPLE_OUT"
+assert_contains "finished" "$SIMPLE_OUT"
+
+echo "========================================="
+echo "3. Aspas e tokenização"
+echo "========================================="
+QUOTED_OUT="$ROOT_DIR/tmp/quoted.out"
+"$RUNNER" -e 1 "echo Teste com aspas concluido" > "$QUOTED_OUT" 2>&1
+assert_contains "Teste com aspas concluido" "$QUOTED_OUT"
+
+echo "========================================="
+echo "4. Redirecionamentos e pipes"
+echo "========================================="
+printf 'linha 1\nlinha 2\nlinha 3\n' > "$ROOT_DIR/tmp/teste_linhas.txt"
+"$RUNNER" -e 4 "wc -l < $ROOT_DIR/tmp/teste_linhas.txt > $ROOT_DIR/tmp/resultado_wc.txt" > "$ROOT_DIR/tmp/wc.out" 2>&1
+assert_file_equals "3" "$ROOT_DIR/tmp/resultado_wc.txt"
+PIPE_OUT="$ROOT_DIR/tmp/pipe.out"
+"$RUNNER" -e 2 "echo abc | wc -c" > "$PIPE_OUT" 2>&1
+assert_contains "executing command" "$PIPE_OUT"
+
+ERR_OUT="$ROOT_DIR/tmp/err.out"
+"$RUNNER" -e 5 "ls ficheiro_nao_existe 2> $ROOT_DIR/tmp/erros_ls.txt" > "$ERR_OUT" 2>&1 || true
+if [[ ! -s "$ROOT_DIR/tmp/erros_ls.txt" ]]; then
+	echo "[FAIL] expected stderr redirection file to be non-empty" >&2
+	exit 1
+fi
+
+echo "========================================="
+echo "5. Consulta de comandos em execução e em espera"
+echo "========================================="
+"$RUNNER" -e 1 "sleep 2" > "$ROOT_DIR/tmp/sleep1.out" 2>&1 &
+P1=$!
+"$RUNNER" -e 2 "sleep 2" > "$ROOT_DIR/tmp/sleep2.out" 2>&1 &
+P2=$!
+"$RUNNER" -e 3 "sleep 2" > "$ROOT_DIR/tmp/sleep3.out" 2>&1 &
+P3=$!
+sleep 0.5
+QUERY_OUT="$ROOT_DIR/tmp/query.out"
+"$RUNNER" -c > "$QUERY_OUT" 2>&1
+assert_contains "Executing" "$QUERY_OUT"
+assert_contains "Scheduled" "$QUERY_OUT"
+assert_contains "user-id" "$QUERY_OUT"
+wait "$P1" "$P2" "$P3"
+
+echo "========================================="
+echo "6. Fair scheduling e limite de paralelismo"
+echo "========================================="
+"$RUNNER" -s > "$ROOT_DIR/tmp/shutdown1.out" 2>&1 || true
+wait "$CONTROLLER_PID" 2>/dev/null || true
+
+"$CONTROLLER" 1 fair > "$ROOT_DIR/tmp/controller2.out" 2> "$ROOT_DIR/tmp/controller2.err" &
+CONTROLLER_PID=$!
+sleep 1
+
+"$RUNNER" -e 9 "sleep 3" > "$ROOT_DIR/tmp/fair_sleep.out" 2>&1 &
 P1=$!
 sleep 0.2
-# O resto fica em Scheduled
-./runner -e 1 "echo [U1-A]" &
+"$RUNNER" -e 1 "echo [U1-A]" > "$ROOT_DIR/tmp/u1a.out" 2>&1 &
 P2=$!
-./runner -e 1 "echo [U1-B]" &
+"$RUNNER" -e 1 "echo [U1-B]" > "$ROOT_DIR/tmp/u1b.out" 2>&1 &
 P3=$!
-./runner -e 2 "echo [U2-A]" &
+"$RUNNER" -e 2 "echo [U2-A]" > "$ROOT_DIR/tmp/u2a.out" 2>&1 &
 P4=$!
-./runner -e 1 "echo [U1-C]" &
+"$RUNNER" -e 1 "echo [U1-C]" > "$ROOT_DIR/tmp/u1c.out" 2>&1 &
 P5=$!
-./runner -e 3 "echo [U3-A]" &
+"$RUNNER" -e 3 "echo [U3-A]" > "$ROOT_DIR/tmp/u3a.out" 2>&1 &
 P6=$!
 
-echo "Escrevendo output (a ordem de U1, U2, U3 vai alternar graças ao Fair Round-Robin):"
-wait $P1 $P2 $P3 $P4 $P5 $P6
+sleep 0.5
+QUERY_OUT2="$ROOT_DIR/tmp/query2.out"
+"$RUNNER" -c > "$QUERY_OUT2" 2>&1
+assert_contains "Executing" "$QUERY_OUT2"
+assert_contains "Scheduled" "$QUERY_OUT2"
 
-echo -e "\n========================================="
-echo "7. Verificar Histórico (tmp/history.log)"
-echo "========================================="
-cat tmp/history.log
+wait "$P1" "$P2" "$P3" "$P4" "$P5" "$P6"
 
-echo -e "\n========================================="
-echo "8. Teste Final de Shutdown (-s)"
-echo "========================================="
-./runner -s
-wait $CONTROLLER_PID 2>/dev/null
-echo "Todos os testes concluídos com sucesso e controller desligado de forma limpa!"
+if [[ ! -f "$ROOT_DIR/tmp/history.log" ]]; then
+	echo "[FAIL] history.log was not created" >&2
+	exit 1
+fi
+assert_contains "user=" "$ROOT_DIR/tmp/history.log"
+assert_contains "command=" "$ROOT_DIR/tmp/history.log"
+assert_contains "duration=" "$ROOT_DIR/tmp/history.log"
+
+"$RUNNER" -s > "$ROOT_DIR/tmp/shutdown2.out" 2>&1
+wait "$CONTROLLER_PID"
+
+assert_contains "controller exited" "$ROOT_DIR/tmp/shutdown2.out"
+
+echo "All shell tests passed."
