@@ -283,6 +283,12 @@ static int run_pipeline(int cmd_argc, char **cmd_argv) {
         }
 
         pids[i] = fork();
+        // PROCESSO FILHO:
+        // - Redireciona stdin/stdout para pipes anteriores/seguintes
+        // - Aplica redireções (<, >, 2>)
+        // - Executa comando com execvp()
+        // - Termina com _exit()
+
         if (pids[i] < 0) {
             perror("fork");
             if (pipefd[0] >= 0) {
@@ -829,39 +835,4 @@ int run_runner(int argc, char *argv[]) {
  *    - termina
  *
  *
- * DECISÕES DE DESIGN IMPORTANTES
- * ==============================
- *
- * 1. Command ID Assignment
- *    - Centralizado no controller
- *    - Garante unicidade global e ordem de chegada observável
- *    - Alternativa (runner assign): problema com PIDs reutilizados, falta de ordem
- *
- * 2. Timing Measurement
- *    - Controller marca "submitted_at" na rececao (não no runner)
- *    - Rácio: clock do controller é origem de verdade
- *    - Alternativa: runner envia timestamp -> problema com clock skew
- *
- * 3. Response Protocol Split (simple vs query)
- *    - Respostas simples (~140B) para exec/shutdown/error
- *    - Respostas grandes (~3KB) apenas para query
- *    - Rácio: otimiza uso de FIFO, reduz latência para ops normais
- *
- * 4. O_RDWR on runner FIFO
- *    - open(..., O_RDWR) previne EOF quando controller escreve e fecha
- *    - Alternativa (O_RDONLY): read() retorna 0 em EOF, precisa reabertura
- *    - Semântica: runner fica aberto como escritor "fictício" para evitar EOF
- *
- * 5. Fairness Algorithm
- *    - Per-user dispatch count (histograma)
- *    - Seleciona user com menor count (tie-break por FIFO)
- *    - Rácio: simples O(n) em MAX_USERS, evita starvation
- *    - NÃO é round-robin estrito (que exigiria estado por-user de "última posição")
- *
- * 6. Pipeline Execution
- *    - Direct fork/pipe/execvp (sem shell)
- *    - Vantages: controlo, segurança, velocidade
- *    - Limitações: parsing básico (sem quoting de shell)
- *    - Status devolvido: apenas do último pipe stage (coerente com shells)
- */
-
+*/

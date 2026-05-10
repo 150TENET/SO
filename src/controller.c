@@ -8,11 +8,11 @@
  * Contem metadados necessarios para rastreamento e logging.
  */
 typedef struct {
-    pid_t runner_pid;         /* PID do runner que submete */
-    int user_id;              /* ID do utilizador (para fairness) */
-    long command_id;          /* ID central, unico e monotonico */
-    struct timeval submitted_at; /* Timestamp: quando controller recebeu REQ_EXEC */
-} scheduled_command_t;
+    pid_t runner_pid;               /* PID do runner que submete */
+    int user_id;                    /* ID do utilizador (para fairness) */
+    long command_id;                /* ID central, unico e monotonico */
+    struct timeval submitted_at;    /* Timestamp: quando controller recebeu REQ_EXEC */
+} command_t ;
 
 /*
  * Politica de escalonamento aplicada.
@@ -47,11 +47,11 @@ typedef struct {
     int last_dispatched_user;   /* Historico (aux): ultimo user autorizado */
     
     /* Fila de espera */
-    scheduled_command_t scheduled[MAX_QUEUE_ITEMS];
+    command_t scheduled[MAX_QUEUE_ITEMS];
     int scheduled_count;        /* Quantos jobs em scheduled[] */
     
     /* Jobs em execucao */
-    scheduled_command_t executing[MAX_QUEUE_ITEMS];
+    command_t executing[MAX_QUEUE_ITEMS];
     int executing_count;        /* Quantos jobs em executing[] (<=max_parallel sempre) */
     
     /* Historico de fairness por user */
@@ -110,30 +110,11 @@ static double elapsed_seconds(const struct timeval *start, const struct timeval 
     return seconds + useconds;
 }
 
-static void debug_print_state(const char *event, const controller_state_t *state) {
-    int i;
-
-    printf("[controller] %s | executing=%d scheduled=%d shutdown=%d\n",
-           event,
-           state->executing_count,
-           state->scheduled_count,
-           state->shutdown_requested);
-
-    for (i = 0; i < state->executing_count; i++) {
-        printf("[controller]   running runner=%d user=%d command=%ld\n",
-               (int)state->executing[i].runner_pid,
-               state->executing[i].user_id,
-               state->executing[i].command_id);
-    }
-
-    fflush(stdout);
-}
-
 /* remove_scheduled_at: remove e devolve comando de scheduled[] por indice.
  * Faz shift dos elementos a direita. Complexidade: O(n).
  * Retorna: 0=sucesso, -1=erro (indice invalido)
  */
-static int remove_scheduled_at(controller_state_t *state, int index, scheduled_command_t *out) {
+static int remove_scheduled_at(controller_state_t *state, int index, command_t *out) {
     int i;
 
     if (index < 0 || index >= state->scheduled_count) {
@@ -151,7 +132,7 @@ static int remove_scheduled_at(controller_state_t *state, int index, scheduled_c
 /* append_executing: adiciona comando ao final de executing[] se houver espaco.
  * Operacao O(1). Retorna: 0=sucesso, -1=erro (executing[] cheio)
  */
-static int append_executing(controller_state_t *state, const scheduled_command_t *command) {
+static int append_executing(controller_state_t *state, const command_t *command) {
     if (state->executing_count >= MAX_QUEUE_ITEMS) {
         return -1;
     }
@@ -232,7 +213,7 @@ static int next_scheduled_index(const controller_state_t *state) {
  * Formato: user=<id> command=<id> runner=<pid> duration=<segundos> exit=<status>
  * Retorna: 0=sucesso, -1=erro
  */
-static int log_finished_command(const scheduled_command_t *command, int exit_status) {
+static int log_finished_command(const command_t *command, int exit_status) {
     struct timeval finished_at;
     int fd;
     char buf[512];
@@ -341,7 +322,7 @@ static int schedule_dispatch(controller_state_t *state) {
     while (!state->shutdown_requested &&
            state->executing_count < state->max_parallel &&
            state->scheduled_count > 0) {
-        scheduled_command_t command;
+        command_t command;
         int idx;
 
         int scheduled_idx = next_scheduled_index(state);
@@ -371,7 +352,6 @@ static int schedule_dispatch(controller_state_t *state) {
             state->last_dispatched_user = command.user_id;
             /* Change #3: track dispatch count for round-robin */
             increment_user_dispatch(state, command.user_id);
-            debug_print_state("dispatched command", state);
         }
     }
     return 0;
@@ -383,7 +363,7 @@ static int schedule_dispatch(controller_state_t *state) {
  * Retorna: 0=sucesso, -1=erro
  */
 static int handle_exec_request(controller_state_t *state, const request_message_t *request) {
-    scheduled_command_t command;
+    command_t command;
 
     if (state->shutdown_requested) {
         return send_simple_response(request->runner_pid,
@@ -407,7 +387,6 @@ static int handle_exec_request(controller_state_t *state, const request_message_
     gettimeofday(&command.submitted_at, NULL);
 
     state->scheduled[state->scheduled_count++] = command;
-    debug_print_state("received exec request", state);
 
     /* Change #1: no ACK sent — go straight to dispatch */
     return schedule_dispatch(state);
@@ -428,7 +407,6 @@ static int handle_finished_request(controller_state_t *state, const request_mess
 
     log_finished_command(&state->executing[idx], request->exit_status);
     remove_executing_at(state, idx);
-    debug_print_state("command finished", state);
     return schedule_dispatch(state);
 }
 
@@ -554,7 +532,6 @@ int run_controller(int argc, char *argv[]) {
         case REQ_SHUTDOWN:
             state.shutdown_requested = 1;
             state.shutdown_runner_pid = request.runner_pid;
-            debug_print_state("shutdown requested", &state);
             send_simple_response(request.runner_pid, RESP_SHUTDOWN_ACCEPTED, 0, NULL);
             break;
         case REQ_FINISHED:
